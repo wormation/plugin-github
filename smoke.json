@@ -1,0 +1,60 @@
+{
+  "format": 1,
+  "variables": {},
+  "flows": [
+    {
+      "key": "210e5784-2753-4f36-9ce1-712e7ab53c28",
+      "name": "GitHub · list issues",
+      "credentials": [
+        {
+          "type": "githubApi",
+          "name": "GitHub smoke account"
+        }
+      ],
+      "settings": {
+        "tags": [
+          "node-smoke-test"
+        ]
+      },
+      "definition": {
+        "edges": [
+          {
+            "from": "start",
+            "to": "read"
+          }
+        ],
+        "nodes": [
+          {
+            "id": "start",
+            "type": "trigger.start",
+            "position": {
+              "x": 0,
+              "y": 0
+            },
+            "config": {}
+          },
+          {
+            "id": "read",
+            "type": "tenantpkg.github.github.repository@0.1.0:14ed3d79f54e2196bd03eb3caff548bf21dc5d4b3551d249c4ff4debf97cad03",
+            "position": {
+              "x": 270,
+              "y": 0
+            },
+            "config": {
+              "operation": "issues",
+              "credential": "rustmation:credential:0",
+              "owner": "{{ $json.owner }}",
+              "repository": "{{ $json.repository }}",
+              "query": [
+                {
+                  "name": "per_page",
+                  "value": "1"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
