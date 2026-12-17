@@ -1,0 +1,11 @@
+id = "github"
+version = "0.1.0"
+kinds = ["github.repository"]
+hosts = ["api.github.com"]
+http_credential = true
+icon = "brand:github"
+protocol = "0.3.0"
+
+[execution."github.repository"]
+automatic_retry = true
+requires = ["expressions", "batch", "http", "required-http-credential", "http-body-10m", "github-api"]
