@@ -7,7 +7,7 @@
       "name": "GitHub · list issues",
       "credentials": [
         {
-          "type": "plugin:30db80f695370a4475729904f7980433ec340609a39612314ec7f3390581de6f",
+          "type": "plugin:7aee03b939c06eb234c4605ccacc1c7de44de1bf7f847f75e0ba538df645e49c",
           "name": "GitHub smoke account"
         }
       ],
@@ -35,7 +35,7 @@
           },
           {
             "id": "read",
-            "type": "tenantpkg.github.github.repository@1.0.0:9776bcb6d315ed490a3afe0c27a5df0a4bc14af760d25d7ee1faafd3f9748aa6",
+            "type": "tenantpkg.github.github.repository@1.1.0:b6704ec3b76f8d2465ddb778f714a5cae08dd2aeba0d10c60caf0cba1cf1e7a0",
             "position": {
               "x": 270,
               "y": 0

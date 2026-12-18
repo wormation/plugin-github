@@ -1,5 +1,5 @@
 id = "github"
-version = "1.0.0"
+version = "1.1.0"
 kinds = ["github.repository", "github.api"]
 hosts = ["api.github.com"]
 icon = "brand:github"

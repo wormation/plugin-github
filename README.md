@@ -10,8 +10,9 @@ GitHub token:
   searches issues, pull requests and repositories, or sends a custom REST
   request to any path below `https://api.github.com`.
 
-Version 1.0.0 requires a Wormation server and worker fleet with plugin
-protocol 0.3 and package-defined credentials. It was tested against Wormation
+Version 1.1.0 keeps all 24 operations from 1.0.0 and adds contributor
+instructions in `AGENTS.md`. It requires a Wormation server and worker fleet
+with plugin protocol 0.3 and package-defined credentials. Version 1.0.0 was tested against Wormation
 `ef011eb` (after v0.35.0) with SDK 0.2.0.
 
 ## Upgrading from 0.1.x
@@ -19,13 +20,13 @@ protocol 0.3 and package-defined credentials. It was tested against Wormation
 1.0.0 is a breaking release. It ships its own **GitHub access token**
 credential and no longer accepts the core *GitHub API* (`githubApi`) or
 generic HTTP credentials. Nodes saved with 0.1.x stay pinned to that version
-and keep working. To upgrade a node, enable 1.0.0, open **Review plugin
+and keep working. To upgrade a node, enable 1.1.0, open **Review plugin
 upgrades** in the editor and select a GitHub access token credential. Other
 settings carry over. The `issues`, `createIssue` and `pullRequests`
 operations keep their names and output shape.
 
-Automatic retries are disabled for both nodes in 1.0.0 so writes run exactly
-once. Use an explicit error branch where a read should be retried.
+Automatic retries are disabled for both nodes. Use an explicit error branch
+where a read should be retried.
 
 ## Connect and run
 
