@@ -16,8 +16,15 @@ ITEM = {
     "labels": "Café & Co",
     "data": {"title": "Investigate", "labels": ["bug"]},
 }
-BODY = [{"number": 42, "title": "Investigate"}]
+BODY = [
+    {"number": 42, "title": "Investigate", "body": "Details", "state": "open"},
+    {"number": 43, "body": None, "state": "closed"},
+]
+SEARCH = {"items": BODY, "total_count": 2}
+MIXED = [{"id": 1}, 2, None, [3], 2]
+DIRECTORY = [{"type": "file", "name": "README.md"}, {"type": "dir", "name": "docs"}]
 FILE = "Café\n"
+FILE_BODY = {"encoding": "base64", "content": base64.encodebytes(FILE.encode()).decode()}
 LINK = '<https://api.github.com/repos/octo/demo/issues?page=3>; rel="next"'
 RESET = 1767225600
 RATE = {
@@ -27,7 +34,6 @@ RATE = {
     "X-RateLimit-Reset": str(RESET),
     "X-RateLimit-Resource": "core",
 }
-FAILURES = {"revoked", "exhausted", "secondary", "denied", "missing", "invalid", "boundary", "oversize"}
 REPO = {"owner": "{{ $json.owner }}", "repository": "{{ $json.repository }}"}
 NUMBER = dict(REPO, number="{{ $json.number }}")
 LIST = dict(
@@ -63,6 +69,7 @@ def smoke(kind, recipe):
                             "position": {"x": 270, "y": 0},
                             "config": {
                                 "operation": "issues",
+                                "useRawData": False,
                                 "credential": "rustmation:credential:0",
                                 "owner": "{{ $json.owner }}",
                                 "repository": "{{ $json.repository }}",
@@ -82,7 +89,7 @@ def deny_retry(call, node, config):
     flow.update(
         nodes=[
             start,
-            dict(id="step", type=node, configJson=json.dumps(config), settings={"retry": {"maxAttempts": 2}}),
+            {"id": "step", "type": node, "configJson": json.dumps(config), "settings": {"retry": {"maxAttempts": 2}}},
         ],
         edges=[{"from": start["id"], "to": "step"}],
     )
@@ -185,7 +192,110 @@ CASES = [
     ("boundary", "repo", LIST, 1, ("GET", None), True, None),
     ("oversize", "repo", LIST, 1, ("GET", None), False, None),
     ("batch", "repo", LIST, 16, ("GET", None), True, None),
+    ("full list", "repo", dict(LIST, useRawData=True), 1, ("GET", None), True, None),
+    ("full file", "repo", dict(REPO, operation="getContents", path="docs/read me.md", useRawData=True), 1,
+     ("GET", P + "/contents/docs/read%20me.md"), True, None),
+    ("directory", "repo", dict(REPO, operation="getContents", path=""), 1, ("GET", P + "/contents"), True, None),
+    ("empty", "repo", dict(LIST, useRawData=False), 1, ("GET", None), True, None),
+    ("full empty", "repo", dict(LIST, useRawData=True), 1, ("GET", None), True, None),
+    ("full dispatch", "repo", dict(REPO, operation="dispatchWorkflow", workflow="ci.yml",
+                                    body='{"ref":"main"}', useRawData=True), 1,
+     ("POST", P + "/actions/workflows/ci.yml/dispatches"), True, None),
+    ("mixed", "api", {"operation": "request", "path": "/mixed"}, 1, ("GET", "/mixed"), True, None),
+    ("full mixed", "api", {"operation": "request", "path": "/mixed", "useRawData": True}, 1,
+     ("GET", "/mixed"), True, None),
+    ("bad flag", "repo", dict(LIST, useRawData="false"), 1, None, False, "useRawData"),
+    ("null flag", "api", {"useRawData": None}, 1, None, False, "useRawData"),
+    ("full failure", "api", {"useRawData": True}, 1, ("GET", "/user"), False, "rate limit exhausted"),
+    ("lost write", "repo", dict(REPO, operation="createIssue", body='{"title":"once"}'), 2,
+     ("POST", P + "/issues"), False, None),
+    ("too many", "api", {"operation": "request", "path": "/large"}, 16, ("GET", "/large"), False, "100,000"),
+    ("reflect", "api", {}, 1, ("GET", "/user"), True, None),
+    ("full reflect", "api", {"useRawData": True}, 1, ("GET", "/user"), True, None),
 ]
+
+
+def save_and_reopen(call, flow):
+    saved = call("FlowService/SaveFlow", flow=flow, expectedDraftVersion=flow["draftVersion"])["flow"]
+    reopened = call("FlowService/GetFlow", id=flow["id"])["flow"]
+    assert saved["nodes"] == reopened["nodes"]
+    return reopened
+
+
+def run_draft(call, flow, inputs, node="mapped"):
+    run = call("RunService/StartRun", flowId=flow["id"], draft=flow, inputJson=json.dumps(inputs))["runId"]
+    call("RunService/WatchRun", runId=run)
+    status = call("RunService/GetRun", runId=run)["state"]["run"]
+    assert status["status"] == "succeeded", status.get("error")
+    data = call("RunService/GetNodeData", runId=run, nodeId=node, side="DATA_SIDE_OUTPUT")
+    return json.loads(data.get("itemsJson") or "[]")
+
+
+def mapping(start, raw):
+    root = "$json.body" if raw else "$json"
+    return json.dumps({"keepOnlySet": True, "assignments": [
+        {"name": "number", "value": "{{ " + root + ".number }}"},
+        {"name": "note", "value": "{{ " + root + ".body }}"},
+        {"name": "source", "value": "{{ $('" + start + "').linked().repository }}"},
+    ]})
+
+
+def downstream(call, kind, account, calls, state, baseline):
+    """Run both output modes through saved drafts and a linked Edit Fields node."""
+    flow = call("FlowService/CreateFlow", name="GitHub response items")["flow"]
+    start = flow["nodes"][0]["id"]
+    config = dict(NUMBER, operation="getIssue", credential=account)
+    flow["nodes"].extend([
+        {"id": "read", "type": kind, "configJson": json.dumps(config)},
+        {"id": "mapped", "type": "core.set", "configJson": mapping(start, True)},
+    ])
+    flow["edges"] = [{"from": start, "to": "read"}, {"from": "read", "to": "mapped"}]
+    expected = [{"number": 42, "note": "Details", "source": "demo"}]
+    calls.clear()
+    if baseline:
+        old_kind, old_account = baseline
+        old_config = dict(config, credential=old_account)
+        flow["nodes"][1].update(type=old_kind, configJson=json.dumps(old_config))
+        original = save_and_reopen(call, flow)
+        assert run_draft(call, original, [ITEM]) == expected and len(calls) == 1
+        calls.clear()
+        flow = call("VersionService/PublishFlow", flowId=flow["id"], expectedDraftVersion=original["draftVersion"],
+                    expectedPublishedVersion=original.get("publishedVersion", "0"))["flow"]
+        review = call("FlowService/ReviewPluginUpgrade", flow=flow, selection=[{
+            "nodeId": "read", "source": old_kind, "target": kind, "configJson": json.dumps(config),
+        }])
+        (patch,) = review["patch"]
+        assert patch["target"] == kind and json.loads(patch["configJson"]) == config
+        flow["nodes"][1].update(type=kind, configJson=patch["configJson"])
+        assert not calls
+    for raw in [True, False]:
+        config["useRawData"] = raw
+        flow["nodes"][1]["configJson"] = json.dumps(config)
+        flow["nodes"][2]["configJson"] = mapping(start, raw)
+        flow = save_and_reopen(call, flow)
+        assert json.loads(flow["nodes"][1]["configJson"]) == config
+        assert run_draft(call, flow, [ITEM]) == expected and len(calls) == 1
+        calls.clear()
+
+    state["mode"] = "linked"
+    inputs = [dict(ITEM, repository=f"repo{i}") for i in range(16)]
+    flow["nodes"][1]["configJson"] = json.dumps(dict(REPO, operation="issues", credential=account, useRawData=False))
+    flow = save_and_reopen(call, flow)
+    expected = [{"number": issue["number"], "note": issue["body"], "source": item["repository"]}
+                for i, item in enumerate(inputs) for issue in BODY[:min(i, 2)]]
+    assert run_draft(call, flow, inputs) == expected
+    assert [c[1] for c in calls] == [f"/repos/octo/repo{i}/issues" for i in range(16)]
+    calls.clear()
+    assert run_draft(call, flow, inputs[:1]) == [] and len(calls) == 1
+    calls.clear()
+    state["mode"] = "ok"
+    print("reopened both modes; verified 29 linked issues from 16 inputs and empty output", flush=True)
+    if baseline:
+        assert flow["publishedVersion"] == original["draftVersion"]
+        restored = call("VersionService/RestoreVersion", flowId=flow["id"], version=original["draftVersion"],
+                        expectedDraftVersion=flow["draftVersion"])["flow"]
+        assert restored["nodes"] == original["nodes"] and not calls
+        print("1.1.0 upgrade review, mapping migration and rollback without replay passed", flush=True)
 
 
 def check(api, args):
@@ -208,11 +318,27 @@ def check(api, args):
             return 200, {"resources": {}}, RATE
         assert headers["Accept"] == "application/vnd.github+json"
         assert headers["X-GitHub-Api-Version"] == "2022-11-28"
-        assert headers["User-Agent"].startswith("wormation-plugin-github/1.")
+        assert headers["User-Agent"] in ("wormation-plugin-github/1.1.0", "wormation-plugin-github/2.0.0")
         mode = state["mode"]
+        if mode == "linked":
+            index = int(path.split("/")[3].removeprefix("repo"))
+            return 200, BODY[:min(index, 2)], RATE
+        if mode == "collect" and len(calls) == 16:
+            return 403, {"message": TOKEN}, {"X-RateLimit-Remaining": "0"}
+        if mode in ("empty", "full empty"):
+            return 200, [], RATE
+        if mode in ("reflect", "full reflect"):
+            return 200, {"login": TOKEN}, {"X-Echo": TOKEN}
+        if mode == "lost write":
+            return None, None
+        if mode == "too many":
+            # Only the cumulative count exceeds the limit, in the second window.
+            return 200, [0] * 100000 if len(calls) == 16 else [0]
+        if path == "/mixed":
+            return 200, MIXED
         if mode == "revoked":
             return 401, {"message": "Bad credentials " + TOKEN}
-        if mode == "exhausted":
+        if mode in ("exhausted", "full failure"):
             return 403, {"message": TOKEN}, dict(RATE, **{"X-RateLimit-Remaining": "0", "X-RateLimit-Used": "5000"})
         if mode == "secondary":
             return 429, {"message": "secondary rate limit"}, {"Retry-After": "60"}
@@ -226,8 +352,16 @@ def check(api, args):
             return 200, json.dumps(BODY).encode().ljust(10 * 1024 * 1024 + int(mode == "oversize"))
         if path.endswith("/dispatches"):
             return 204, b""
+        if path.endswith("/contents"):
+            return 200, DIRECTORY, RATE
         if "/contents/" in path:
-            return 200, {"encoding": "base64", "content": base64.encodebytes(FILE.encode()).decode()}, RATE
+            return 200, FILE_BODY, RATE
+        if path.startswith("/search/"):
+            return 200, SEARCH, RATE
+        if path.endswith("/issues/42"):
+            return 200, BODY[0], RATE
+        if path == P + "/issues?per_page=1":
+            return 200, BODY[:1], RATE
         if method != "GET":
             return 201, BODY[0], RATE
         return 200, BODY, dict(RATE, Link=LINK)
@@ -261,8 +395,30 @@ def check(api, args):
             state["legacy"] = False
             calls.clear()
 
+        baseline = None
+        if args.baseline:
+            prior = api.install(call, args.baseline)
+            assert prior["version"] == "1.1.0"
+            previous_kind = next(k for k in prior["kinds"] if ".github.repository@" in k)
+            previous_recipe = prior["credentialRequests"][0]["id"]
+            call("PluginService/SetPluginActivation", package="github", version=prior["version"],
+                 installation=prior["installation"], enabled=True, hosts=["api.github.com"],
+                 approvedTypes=[previous_recipe], acknowledgeUnsigned=True)
+            previous_account = call("CredentialService/CreateCredential", name="Prior token", type=previous_recipe,
+                                    fields={"token": TOKEN})["credential"]["id"]
+            baseline = previous_kind, previous_account
+            result = api.run(call, previous_kind, dict(LIST, credential=previous_account), [ITEM])
+            (legacy,) = json.loads(result["itemsJson"])
+            assert legacy["body"] == BODY and legacy["headers"]["link"] == LINK and len(calls) == 1
+            calls.clear()
+
         plugin = api.install(call, args.bundle, "wormation/plugin-github" if args.marketplace else None)
-        assert plugin["version"].startswith("1.")
+        assert plugin["version"] == "2.0.0"
+        component = base64.b64decode(json.loads(args.bundle.read_bytes())["component"])
+        if not args.marketplace:
+            assert component == Path("plugin.wasm").read_bytes()
+        digest = hashlib.sha256(component).hexdigest()
+        assert all(k.endswith("@2.0.0:" + digest) for k in plugin["kinds"])
         kinds = {
             "repo": next(k for k in plugin["kinds"] if ".github.repository@" in k),
             "api": next(k for k in plugin["kinds"] if ".github.api@" in k),
@@ -280,12 +436,18 @@ def check(api, args):
         }
         call("PluginService/SetPluginActivation", **activation)
         draft = smoke(kinds["repo"], recipe)
-        if args.marketplace:
+        if args.marketplace or not args.export_smoke:
             assert json.loads(Path("smoke.json").read_text()) == draft
-        call("VersionService/ImportBundle", bundleJson=json.dumps(draft))
-        saved = call("CredentialService/CreateCredential", name="GitHub token", type=recipe, fields={"token": TOKEN})
+        saved = call("CredentialService/CreateCredential", name="GitHub smoke account", type=recipe, fields={"token": TOKEN})
         assert TOKEN not in json.dumps(saved)
         account = saved["credential"]["id"]
+        (smoke_id,) = call("VersionService/ImportBundle", bundleJson=json.dumps(draft))["flowIds"]
+        imported = call("FlowService/GetFlow", id=smoke_id)["flow"]
+        assert json.loads(imported["nodes"][1]["configJson"])["credential"] == account
+        assert run_draft(call, imported, [ITEM], "read") == BODY[:1]
+        assert [(c[0], c[1]) for c in calls] == [("GET", P + "/issues?per_page=1")]
+        calls.clear()
+        print("imported smoke draft executed with one authenticated read", flush=True)
 
         for mode, status in [("ok", "succeeded|"), ("revoked", "failed|")]:
             state["mode"] = mode
@@ -306,13 +468,14 @@ def check(api, args):
             deny_retry(call, kind, dict(REPO, credential=account))
 
         for name, kind, config, count, expected, ok, fragment in CASES:
-            state["mode"] = name if name in FAILURES else "ok"
+            state["mode"] = name
             calls.clear()
             result = api.run(call, kinds[kind], dict(config, credential=account), [ITEM] * count)
             text = json.dumps(result, ensure_ascii=False)
             assert TOKEN not in text, name
             assert result["status"] == ("succeeded" if ok else "failed"), (name, result.get("error"))
-            assert len(calls) == (count if expected else 0), (name, len(calls))
+            expected_calls = 1 if name == "lost write" else count if expected else 0
+            assert len(calls) == expected_calls, (name, len(calls))
             if expected and expected[1]:
                 assert all((c[0], c[1]) == expected for c in calls), (name, calls)
             if fragment:
@@ -324,17 +487,41 @@ def check(api, args):
             rows = json.loads(result.get("itemsJson") or "[]")
             if name == "create":
                 assert json.loads(calls[0][3]) == ITEM["data"]
-            if name == "list":
+            if name == "full list":
+                assert len(rows) == 1 and rows[0]["status"] == 200
                 assert rows[0]["body"] == BODY and rows[0]["headers"]["link"] == LINK
                 assert rows[0]["rateLimit"] == {
                     "limit": 5000, "remaining": 4999, "used": 1, "reset": RESET, "resource": "core"}
-            if name == "contents":
-                assert rows[0]["text"] == FILE
-            if name == "dispatch":
-                assert rows[0]["status"] == 204 and rows[0]["body"] is None
+                if baseline:
+                    for response in [legacy, rows[0]]:
+                        response["headers"].pop("date", None)
+                    assert rows[0] == legacy
+            elif name == "full file":
+                assert len(rows) == 1 and rows[0]["text"] == FILE and rows[0]["body"] == FILE_BODY
+            elif name == "full dispatch":
+                assert len(rows) == 1 and rows[0]["status"] == 204 and rows[0]["body"] is None
+            elif name in ("full empty", "full mixed"):
+                assert len(rows) == 1 and rows[0]["body"] == ([] if name == "full empty" else MIXED)
+            elif name in ("reflect", "full reflect"):
+                assert len(rows) == 1 and "login" in (rows[0]["body"] if name == "full reflect" else rows[0])
+            elif ok:
+                expected_rows = {
+                    "issue": [BODY[0]], "contents": [FILE_BODY], "directory": DIRECTORY,
+                    "dispatch": [{}], "search": [SEARCH], "search repos": [SEARCH], "empty": [],
+                    "mixed": [{"id": 1}, {"value": 2}, {"value": None}, {"value": [3]}, {"value": 2}],
+                }.get(name, BODY * count if expected[0] == "GET" else [BODY[0]])
+                assert rows == expected_rows, (name, rows)
             print(name, len(calls), "requests", flush=True)
+        state["mode"] = "collect"
+        calls.clear()
+        result = api.run(call, kinds["repo"], dict(LIST, credential=account), [ITEM] * 17, collect=True)
+        assert TOKEN not in json.dumps(result) and len(calls) == 17
+        assert json.loads(result["itemsJson"]) == BODY * 16
+        (failure,) = result["failures"]
+        assert "item 15:" in failure["error"] and "rate limit exhausted" in failure["error"]
         state["mode"] = "ok"
         calls.clear()
+        downstream(call, kinds["repo"], account, calls, state, baseline)
 
         def withdraw():
             call("PluginService/SetPluginActivation", **dict(activation, approvedTypes=[]))
@@ -387,7 +574,7 @@ def check(api, args):
                        inputJson=json.dumps(event))["runId"]
             call("RunService/WatchRun", runId=run)
             data = call("RunService/GetNodeData", runId=run, nodeId="step", side="DATA_SIDE_OUTPUT")
-            assert json.loads(data["itemsJson"])[0]["rateLimit"]["remaining"] == 4999
+            assert json.loads(data["itemsJson"]) == BODY
             assert [(c[0], c[1]) for c in calls] == [("GET", P + "/pulls?head=octo%3Afix-42")], calls
             calls.clear()
             print("active Issues trigger kept its registration across the upgrade", flush=True)
@@ -414,6 +601,7 @@ if __name__ == "__main__":
     parser.add_argument("--wormation", type=Path, default=Path("../../wormation"))
     parser.add_argument("--bundle", type=Path, default=Path("target/github.wormation-plugin"))
     parser.add_argument("--previous", type=Path, help="v0.1.x bundle: check pinning and the upgrade review")
+    parser.add_argument("--baseline", type=Path, help="v1.1.0 bundle: compare full output and check draft rollback")
     parser.add_argument("--export-smoke", type=Path)
     parser.add_argument("--marketplace", action="store_true")
     args = parser.parse_args()
