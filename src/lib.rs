@@ -6,6 +6,8 @@ use url::Url;
 use wormation_plugin_sdk::guest_v3::{self as api, *};
 
 mod catalog;
+mod parameters;
+use catalog::{List, Operation};
 
 const REPOSITORY: &str = "github.repository";
 const API: &str = "github.api";
@@ -13,6 +15,8 @@ const BASE: &str = "https://api.github.com";
 const LIMIT: u32 = 10 * 1024 * 1024;
 const MAX_ITEMS: usize = 100_000;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
+/// The host's limit for one execution.
+const MAX_REQUESTS: u32 = 1024;
 const USER_AGENT: &str = concat!("wormation-plugin-github/", env!("CARGO_PKG_VERSION"));
 struct GitHub;
 
@@ -26,14 +30,15 @@ enum Part {
 }
 use Part::*;
 
-#[derive(Debug, PartialEq)]
 struct Route {
+    base: Url,
     method: &'static str,
     parts: Vec<Part>,
-    /// Prepend `q` from the `search` field.
-    search: bool,
-    /// Decode base64 file content into `text`.
-    contents: bool,
+    operation: &'static Operation,
+    /// Combine up to this many pages. One leaves the request unchanged.
+    pages: u32,
+    /// Emit the entries of a wrapped list.
+    split: bool,
 }
 
 fn descriptor(kind: &str, name: &str, description: &str) -> Descriptor {
@@ -48,9 +53,7 @@ fn descriptor(kind: &str, name: &str, description: &str) -> Descriptor {
         dynamic_outputs: false,
         automatic_retry: false,
         requires: vec![Capability::Batch, Capability::Http, Capability::Expressions],
-        config_schema: catalog::schema(kind)
-            .expect("valid operation catalog")
-            .to_string(),
+        config_schema: catalog::form(kind).into(),
     }
 }
 
@@ -73,13 +76,15 @@ impl api::exports::wormation::node::node::Guest for GitHub {
         vec!["main".into()]
     }
     fn execute(kind: String, ctx: Context) -> Result<NodeResult, NodeError> {
-        execute_window(&kind, ctx, |route, config, source| {
-            let req = request(route, config, |field| {
+        execute_window(
+            &kind,
+            ctx,
+            |field, source| {
                 serde_json::from_str(&host::render(field, source)?)
                     .map_err(|_| format!("Invalid {field}"))
-            })?;
-            host::http_fetch(&req)
-        })
+            },
+            |req, _| host::http_fetch(req),
+        )
     }
 }
 api::export_v3!(GitHub with_types_in api);
@@ -87,7 +92,8 @@ api::export_v3!(GitHub with_types_in api);
 fn execute_window(
     kind: &str,
     ctx: Context,
-    mut send: impl FnMut(&Route, &Value, &Source) -> Result<host::HttpResponse, String>,
+    render: impl Fn(&str, &Source) -> Result<Value, String>,
+    mut send: impl FnMut(&host::HttpRequest, &Source) -> Result<host::HttpResponse, String>,
 ) -> Result<NodeResult, NodeError> {
     if !matches!(kind, REPOSITORY | API) || ctx.resumed {
         return Err(NodeError::Config(
@@ -100,11 +106,13 @@ fn execute_window(
     let config: Value = serde_json::from_str(&ctx.config)
         .map_err(|_| NodeError::Config("Invalid configuration".into()))?;
     let route = validate(kind, &config).map_err(NodeError::Config)?;
-    let raw = match config.get("useRawData") {
-        None => false,
-        Some(Value::Bool(raw)) => *raw,
-        Some(_) => return Err(NodeError::Config("useRawData must be a boolean".into())),
-    };
+    let raw = flag(&config, "useRawData").map_err(NodeError::Config)?;
+    if route.pages > 1 && route.pages.saturating_mul(batch.total) > MAX_REQUESTS {
+        return Err(NodeError::Config(format!(
+            "{} pages for {} input items exceed {MAX_REQUESTS} requests; lower `pages` or split the input",
+            route.pages, batch.total
+        )));
+    }
     // The v3 host runs all windows of one execution on the same WASM instance.
     // Carry only counters between calls, never responses or credentials.
     thread_local! {
@@ -124,9 +132,9 @@ fn execute_window(
                 port: port.port.clone(),
                 index: batch.offset + index as u32,
             };
-            let result = send(&route, &config, &source)
+            let result = request(&route, &config, |field| render(field, &source))
                 .map_err(ResponseError::Item)
-                .and_then(|reply| response(reply, route.contents, raw, budget.items));
+                .and_then(|req| fetch(&route, req, raw, budget.items, |req| send(req, &source)));
             match result {
                 Ok(value) => budget.emit(value, source, &mut rows)?,
                 Err(ResponseError::TooMany) => return Err(item_limit()),
@@ -155,15 +163,53 @@ fn fixed<'a>(config: &'a Value, key: &str, default: &'a str) -> Result<&'a str, 
     }
 }
 
+fn flag(config: &Value, key: &str) -> Result<bool, String> {
+    match config.get(key) {
+        None => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(format!("{key} must be a boolean")),
+    }
+}
+
+/// The API root of the selected credential. Only Enterprise types expose their
+/// address; every other credential belongs to github.com.
+fn base(credential: &Value, graphql: bool) -> Result<Url, String> {
+    let kind = credential["type"].as_str().unwrap_or_default();
+    if !kind.starts_with("enterprise_") {
+        return Ok(Url::parse(BASE).unwrap());
+    }
+    let mut url = credential["origin"]
+        .as_str()
+        .and_then(|origin| Url::parse(origin).ok())
+        .ok_or("The GitHub Enterprise credential has no valid URL")?;
+    let host = url.host_str().unwrap_or_default();
+    if matches!(host, "github.com" | "www.github.com" | "api.github.com") {
+        return Err("Use a GitHub access token credential for github.com".into());
+    }
+    let cloud = host.ends_with(".ghe.com");
+    match kind {
+        "enterprise_cloud" if cloud && host.starts_with("api.") => {}
+        "enterprise_cloud" => {
+            return Err("Set the credential URL to https://api.SUBDOMAIN.ghe.com".into());
+        }
+        _ if cloud => {
+            return Err("Use a GitHub Enterprise Cloud credential for ghe.com".into());
+        }
+        // GraphQL lives next to the versioned REST root.
+        _ => url.set_path(if graphql { "/api" } else { "/api/v3" }),
+    }
+    Ok(url)
+}
+
 fn validate(kind: &str, config: &Value) -> Result<Route, String> {
+    // Nodes saved before 3.1.0 may still hold the only address they accepted.
     if config["baseUrl"]
         .as_str()
-        .unwrap_or(BASE)
-        .trim_end_matches('/')
-        != BASE
+        .is_some_and(|url| !matches!(url.trim_end_matches('/'), "" | BASE))
     {
-        return Err("Use https://api.github.com for GitHub".into());
+        return Err("Remove `baseUrl` and select a GitHub Enterprise credential".into());
     }
+    let credential = &config["credential"];
     let resources = catalog::resources(kind).ok_or("unknown GitHub node")?;
     let id = fixed(config, "resource", resources[0].id)?;
     let resource = resources
@@ -193,9 +239,23 @@ fn validate(kind: &str, config: &Value) -> Result<Route, String> {
         }
         method
     } else {
+        if operation.deletes() && config["confirm"] != true {
+            return Err(format!("enable `confirm` to run `{}`", operation.id));
+        }
         operation.method
     };
+    let pages = if operation.paged() && method == "GET" {
+        fixed(config, "pages", "1")?
+            .trim()
+            .parse()
+            .ok()
+            .filter(|n| (1..=100).contains(n))
+            .ok_or("`pages` must be a number from 1 to 100")?
+    } else {
+        1
+    };
     let route = Route {
+        base: base(credential, operation.graphql())?,
         method,
         parts: operation
             .path
@@ -206,20 +266,19 @@ fn validate(kind: &str, config: &Value) -> Result<Route, String> {
                 _ => Lit(part),
             })
             .collect(),
-        search: operation.search(),
-        contents: operation.id == "getContents",
+        operation,
+        pages,
+        split: operation.list == List::Wrapped && flag(config, "splitItems")?,
     };
-    let mut required: Vec<&str> = route
-        .parts
-        .iter()
-        .filter_map(|part| match part {
-            Field(name) => Some(*name),
-            Path("path") if kind == API => Some("path"),
-            _ => None,
-        })
+    let mut required: Vec<&str> = operation
+        .inputs()
+        .filter(|name| !operation.optional(name))
         .collect();
-    if route.search {
+    if operation.search() {
         required.push("search");
+    }
+    if operation.graphql() {
+        required.push("document");
     }
     for key in required {
         if config[key].as_str().is_none_or(|s| s.trim().is_empty()) && !config[key].is_number() {
@@ -237,13 +296,15 @@ fn text(value: &Value) -> String {
     }
 }
 
-fn segment(value: &str) -> Result<&str, String> {
+/// Names such as the label `C#` may contain any printable character. The URL
+/// encodes them. Owners and custom paths reject text that looks like a URL.
+fn segment(value: &str, name: bool) -> Result<&str, String> {
     if matches!(value, "" | "." | "..") {
         return Err("API path segments cannot be empty or dot segments".into());
     }
     if value
         .chars()
-        .any(|c| c.is_control() || matches!(c, '\\' | '?' | '#'))
+        .any(|c| c.is_control() || c == '\\' || (!name && matches!(c, '?' | '#')))
     {
         return Err("API path segments cannot contain `\\`, `?`, `#` or control characters".into());
     }
@@ -255,7 +316,7 @@ fn request(
     config: &Value,
     render: impl Fn(&str) -> Result<Value, String>,
 ) -> Result<host::HttpRequest, String> {
-    let mut url = Url::parse(BASE).unwrap();
+    let mut url = route.base.clone();
     {
         let mut path = url.path_segments_mut().unwrap();
         path.pop_if_empty();
@@ -267,46 +328,51 @@ fn request(
                 Field(name) => {
                     let value = text(&render(name)?);
                     let value = value.trim();
-                    if *name == "number"
+                    if catalog::numeric(name)
                         && (value.is_empty()
                             || value.len() > 20
                             || !value.bytes().all(|b| b.is_ascii_digit()))
                     {
-                        return Err(
+                        return Err(if *name == "number" {
                             "`number` must be a positive issue or pull request number".into()
-                        );
+                        } else {
+                            format!("`{name}` must be a positive number")
+                        });
                     }
-                    path.push(segment(value)?);
+                    path.push(segment(value, !matches!(*name, "owner" | "repository"))?);
                 }
                 Path(name) => {
                     let value = text(&render(name)?);
                     let value = value.trim();
-                    let custom = route.parts.len() == 1;
+                    let custom = route.operation.custom();
                     let relative = if custom {
                         if value.contains("://")
                             || !value.starts_with('/')
                             || value.starts_with("//")
                         {
-                            return Err("Enter a path relative to https://api.github.com, such as /user/repos".into());
+                            return Err(
+                                "Enter a path relative to the GitHub API, such as /user/repos"
+                                    .into(),
+                            );
                         }
                         &value[1..]
                     } else {
                         value.trim_start_matches('/')
                     };
                     if relative.is_empty() {
-                        if custom {
-                            return Err("fill in `path`".into());
+                        if !route.operation.optional(name) {
+                            return Err(format!("fill in `{name}`"));
                         }
                         continue;
                     }
                     for piece in relative.split('/') {
-                        path.push(segment(piece)?);
+                        path.push(segment(piece, !custom)?);
                     }
                 }
             }
         }
     }
-    if route.search {
+    if route.operation.search() {
         let query = text(&render("search")?);
         if query.trim().is_empty() {
             return Err("fill in `search`".into());
@@ -329,11 +395,19 @@ fn request(
             }
         }
     }
+    if route.pages > 1 && !url.query_pairs().any(|(name, _)| name == "per_page") {
+        url.query_pairs_mut().append_pair("per_page", "100");
+    }
+    let accept = if route.operation.diff() {
+        "application/vnd.github.diff"
+    } else {
+        "application/vnd.github+json"
+    };
     let mut req = host::HttpRequest {
         url: url.into(),
         method: route.method.into(),
         headers: vec![
-            ("accept".into(), "application/vnd.github+json".into()),
+            ("accept".into(), accept.into()),
             ("x-github-api-version".into(), "2022-11-28".into()),
             ("user-agent".into(), USER_AGENT.into()),
         ],
@@ -341,27 +415,57 @@ fn request(
         timeout_ms: 30000,
         max_response_bytes: LIMIT,
     };
-    let body = if route.method == "GET" {
+    let body = if route.operation.graphql() {
+        Some(graphql(config, render)?)
+    } else if route.method == "GET" || !route.operation.payload {
         None
-    } else if config["body"].is_string() {
-        let raw = text(&render("body")?);
-        if raw.trim().is_empty() {
-            None
-        } else {
-            let value: Value = serde_json::from_str(&raw).map_err(|_| "body is not valid JSON")?;
-            Some(value.to_string().into_bytes())
-        }
-    } else if route.method == "POST" {
-        Some(b"{}".to_vec())
     } else {
-        None
+        let payload = if config["body"].is_string() {
+            let raw = text(&render("body")?);
+            if raw.trim().is_empty() {
+                None
+            } else {
+                Some(serde_json::from_str(&raw).map_err(|_| "body is not valid JSON")?)
+            }
+        } else if route.method == "POST" {
+            Some(json!({}))
+        } else {
+            None
+        };
+        parameters::apply(route.operation.id, config, payload, render)?
     };
+    let body = body.map(|value| value.to_string().into_bytes());
     if body.is_some() {
         req.headers
             .push(("content-type".into(), "application/json".into()));
     }
     req.body = body;
     Ok(req)
+}
+
+fn graphql(
+    config: &Value,
+    render: impl Fn(&str) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let document = text(&render("document")?);
+    if document.trim().is_empty() {
+        return Err("fill in `document`".into());
+    }
+    let mut payload = json!({"query": document});
+    if !config["variables"].is_null() {
+        let variables = match render("variables")? {
+            Value::String(raw) if raw.trim().is_empty() => Value::Null,
+            Value::String(raw) => {
+                serde_json::from_str(&raw).map_err(|_| "`variables` is not valid JSON")?
+            }
+            other => other,
+        };
+        if !variables.is_null() && !variables.is_object() {
+            return Err("`variables` must be a JSON object".into());
+        }
+        payload["variables"] = variables;
+    }
+    Ok(payload)
 }
 
 /// Format a Unix epoch as UTC RFC 3339 without a date library.
@@ -402,6 +506,38 @@ fn rate_limit(headers: &Map<String, Value>) -> Option<Value> {
     (!limit.is_empty()).then_some(Value::Object(limit))
 }
 
+/// The fields GitHub rejected, which its message alone does not name.
+fn validation(raw: &[u8]) -> String {
+    let body: Value = serde_json::from_slice(raw).unwrap_or_default();
+    let errors: Vec<String> = match &body["errors"] {
+        Value::Array(errors) => errors
+            .iter()
+            .take(10)
+            .map(|error| {
+                let part = |key: &str| error[key].as_str().unwrap_or_default();
+                let reason = match part("message") {
+                    "" => part("code"),
+                    message => message,
+                };
+                match (part("field"), reason) {
+                    ("", "") => text(error),
+                    ("", reason) => reason.into(),
+                    (field, reason) => format!("{field}: {reason}"),
+                }
+            })
+            .collect(),
+        Value::String(error) => vec![error.clone()],
+        _ => vec![],
+    };
+    if errors.is_empty() {
+        return String::new();
+    }
+    format!(" ({})", errors.join("; "))
+        .chars()
+        .take(500)
+        .collect()
+}
+
 fn failure(status: u16, headers: &Map<String, Value>, raw: &[u8]) -> String {
     let header = |name: &str| headers.get(name).and_then(Value::as_str).map(str::trim);
     let detail: String = serde_json::from_slice::<Value>(raw)
@@ -411,6 +547,7 @@ fn failure(status: u16, headers: &Map<String, Value>, raw: &[u8]) -> String {
         .chars()
         .take(500)
         .collect();
+    let detail = detail + &validation(raw);
     let secondary = detail.to_ascii_lowercase().contains("secondary rate limit");
     if matches!(status, 403 | 429) {
         if let Some(seconds) = header("retry-after").and_then(|v| v.parse::<u64>().ok()) {
@@ -447,6 +584,9 @@ fn failure(status: u16, headers: &Map<String, Value>, raw: &[u8]) -> String {
         }
         404 => format!(
             "GitHub resource not found (status 404); it may not exist, or it may be private or hidden from this token: {detail}"
+        ),
+        301 | 307 | 308 => format!(
+            "GitHub moved this resource (status {status}); check whether the repository or owner was renamed: {detail}"
         ),
         _ => format!("GitHub request failed with status {status}: {detail}"),
     }
@@ -535,12 +675,14 @@ impl<'de> Visitor<'de> for &mut BodyList {
     }
 }
 
-fn response(
-    reply: host::HttpResponse,
-    contents: bool,
-    raw: bool,
-    remaining: usize,
-) -> Result<Value, ResponseError> {
+struct Reply {
+    status: u16,
+    headers: Map<String, Value>,
+    body: Vec<u8>,
+}
+
+/// Join repeated headers and turn an error status into a failure.
+fn accept(reply: host::HttpResponse) -> Result<Reply, ResponseError> {
     let mut headers = Map::new();
     for (name, value) in reply.headers {
         match headers.get_mut(&name) {
@@ -560,13 +702,24 @@ fn response(
             &reply.body,
         )));
     }
+    Ok(Reply {
+        status: reply.status,
+        headers,
+        body: reply.body,
+    })
+}
+
+/// `remaining` bounds a list whose entries become items.
+fn parse(body: &[u8], remaining: Option<usize>) -> Result<Value, ResponseError> {
     let invalid = |_| ResponseError::Item("response is not valid JSON".into());
-    if !raw && reply.body.trim_ascii_start().starts_with(b"[") {
+    if let Some(remaining) = remaining
+        && body.trim_ascii_start().starts_with(b"[")
+    {
         let mut list = BodyList {
             remaining,
             overflow: false,
         };
-        let mut parser = serde_json::Deserializer::from_slice(&reply.body);
+        let mut parser = serde_json::Deserializer::from_slice(body);
         let values = parser.deserialize_seq(&mut list).map_err(|err| {
             if list.overflow {
                 ResponseError::TooMany
@@ -577,45 +730,194 @@ fn response(
         parser.end().map_err(invalid)?;
         return Ok(values);
     }
-    let body: Value = if reply.body.is_empty() {
-        Value::Null
+    if body.is_empty() {
+        Ok(Value::Null)
     } else {
-        serde_json::from_slice(&reply.body).map_err(invalid)?
-    };
-    if !raw {
-        return Ok(body);
+        serde_json::from_slice(body).map_err(invalid)
     }
+}
+
+/// The list itself, or the list inside an object. Issue searches can return
+/// `lexical_fallback_reason` as a second list next to `items`.
+fn entries(body: &mut Value) -> Option<&mut Vec<Value>> {
+    match body {
+        Value::Array(values) => Some(values),
+        Value::Object(fields) => {
+            let items = fields.get("items").is_some_and(Value::is_array);
+            let mut lists = fields
+                .iter_mut()
+                .filter(|(key, value)| value.is_array() && (!items || *key == "items"));
+            let list = lists.next().and_then(|(_, value)| value.as_array_mut());
+            if lists.next().is_some() { None } else { list }
+        }
+        _ => None,
+    }
+}
+
+/// The `rel="next"` query applied to the original URL. GitHub may link to
+/// `/repositories/<id>`, so the reply never chooses the origin or path.
+fn next_page(url: &str, headers: &Map<String, Value>) -> Result<Option<String>, String> {
+    let link = headers
+        .get("link")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some(end) = link.find(r#">; rel="next""#) else {
+        return Ok(None);
+    };
+    let start = link[..end].rfind('<').map_or(0, |i| i + 1);
+    let next = Url::parse(&link[start..end]).map_err(|_| "GitHub sent an invalid next page")?;
+    let mut target = Url::parse(url).map_err(|_| "Invalid URL")?;
+    if next.query().is_none() || next.query() == target.query() {
+        return Err("GitHub pagination did not advance".into());
+    }
+    target.set_query(next.query());
+    Ok(Some(target.into()))
+}
+
+fn fetch(
+    route: &Route,
+    mut req: host::HttpRequest,
+    raw: bool,
+    remaining: usize,
+    mut send: impl FnMut(&host::HttpRequest) -> Result<host::HttpResponse, String>,
+) -> Result<Value, ResponseError> {
+    let limit = (!raw).then_some(remaining);
+    let mut reply = accept(send(&req).map_err(ResponseError::Item)?)?;
+    if route.operation.diff() {
+        let diff = String::from_utf8_lossy(&reply.body).into_owned();
+        return Ok(if raw {
+            envelope(reply.status, reply.headers, diff.into())
+        } else {
+            json!({"diff": diff})
+        });
+    }
+    let mut body = parse(&reply.body, limit)?;
+    let mut fetched = 1;
+    let mut more = false;
+    if route.pages > 1
+        && let Some(list) = entries(&mut body)
+    {
+        let mut bytes = reply.body.len();
+        let mut next = next_page(&req.url, &reply.headers).map_err(ResponseError::Item)?;
+        while let Some(url) = next.take_if(|_| fetched < route.pages) {
+            req.url = url;
+            let page = accept(send(&req).map_err(ResponseError::Item)?)?;
+            bytes += page.body.len();
+            if bytes > LIMIT as usize {
+                return Err(ResponseError::Item(
+                    "Combined GitHub pages exceed 10 MiB; lower `pages`".into(),
+                ));
+            }
+            let mut values = parse(&page.body, limit)?;
+            let values = entries(&mut values)
+                .ok_or_else(|| ResponseError::Item("Expected another GitHub list page".into()))?;
+            list.append(values);
+            fetched += 1;
+            next = next_page(&req.url, &page.headers).map_err(ResponseError::Item)?;
+        }
+        more = next.is_some();
+        // A combined list counts towards the limit only when it becomes items.
+        if limit.is_some_and(|limit| list.len() > limit) && (route.split || body.is_array()) {
+            return Err(ResponseError::TooMany);
+        }
+    }
+    reply.body.clear();
+    if route.operation.graphql() {
+        let errors = json!({"errors": body["errors"]}).to_string();
+        let errors = validation(errors.as_bytes());
+        if !errors.is_empty() {
+            return Err(ResponseError::Item(format!(
+                "GitHub GraphQL request failed:{errors}"
+            )));
+        }
+    }
+    let decoded = if route.operation.contents() {
+        decode(&body)
+    } else {
+        None
+    };
+    if route.operation.id == "getFileText" && decoded.is_none() {
+        return Err(ResponseError::Item(
+            "`path` is not a UTF-8 text file of at most 1 MB".into(),
+        ));
+    }
+    if raw {
+        let mut item = envelope(reply.status, reply.headers, body);
+        if route.pages > 1 {
+            item["pagesFetched"] = fetched.into();
+            item["hasMore"] = more.into();
+        }
+        if let Some(text) = decoded {
+            item["text"] = text.into();
+        }
+        return Ok(item);
+    }
+    if route.operation.id == "getFileText" {
+        body["text"] = decoded.into();
+    }
+    if route.operation.graphql() {
+        return Ok(body["data"].take());
+    }
+    if route.split {
+        return match entries(&mut body) {
+            Some(list) => Ok(Value::Array(std::mem::take(list))),
+            None => Err(ResponseError::Item("Expected a GitHub list".into())),
+        };
+    }
+    Ok(body)
+}
+
+fn envelope(status: u16, headers: Map<String, Value>, body: Value) -> Value {
     let limit = rate_limit(&headers);
-    let mut item = json!({"status": reply.status});
+    let mut item = json!({"status": status});
     item["headers"] = Value::Object(headers);
     item["body"] = body;
     if let Some(limit) = limit {
         item["rateLimit"] = limit;
     }
-    if contents && item["body"]["encoding"] == "base64" {
-        let encoded: String = item["body"]["content"]
-            .as_str()
-            .unwrap_or_default()
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace())
-            .collect();
-        if let Some(text) = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-        {
-            item["text"] = text.into();
-        }
+    item
+}
+
+fn decode(body: &Value) -> Option<String> {
+    if body["encoding"] != "base64" {
+        return None;
     }
-    Ok(item)
+    let encoded: String = body["content"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Send every request to `send`. Fields render to their saved value.
+    fn run(
+        kind: &str,
+        ctx: Context,
+        send: impl FnMut(&host::HttpRequest, &Source) -> Result<host::HttpResponse, String>,
+    ) -> Result<NodeResult, NodeError> {
+        let config: Value = serde_json::from_str(&ctx.config).unwrap();
+        execute_window(kind, ctx, |field, _| Ok(config[field].clone()), send)
+    }
+
     fn envelope(reply: host::HttpResponse, contents: bool) -> Result<String, String> {
-        match response(reply, contents, true, MAX_ITEMS) {
+        let config = if contents {
+            json!({"owner":"o","repository":"r","resource":"repository","operation":"getContents"})
+        } else {
+            json!({"owner":"o","repository":"r"})
+        };
+        let route = validate(REPOSITORY, &config)?;
+        let req = request(&route, &config, |key| Ok(config[key].clone()))?;
+        let mut reply = Some(reply);
+        match fetch(&route, req, true, MAX_ITEMS, |_| Ok(reply.take().unwrap())) {
             Ok(value) => Ok(value.to_string()),
             Err(ResponseError::Item(message)) => Err(message),
             Err(ResponseError::TooMany) => unreachable!(),
@@ -686,10 +988,9 @@ mod tests {
             assert_eq!(field["runtimeExpression"], false);
             for flag in [json!(null), json!("false"), json!(1), json!([]), json!({})] {
                 let config = json!({"owner":"o","repository":"r","useRawData":flag});
-                let result =
-                    execute_window(&descriptor.kind, window(config, 0, 1, false), |_, _, _| {
-                        panic!("sent request before validation")
-                    });
+                let result = run(&descriptor.kind, window(config, 0, 1, false), |_, _| {
+                    panic!("sent request before validation")
+                });
                 assert!(
                     matches!(result, Err(NodeError::Config(msg)) if msg.contains("useRawData"))
                 );
@@ -729,7 +1030,7 @@ mod tests {
                     config["useRawData"] = flag.into();
                 }
                 let mut calls = 0;
-                let result = execute_window(API, window(config, 0, 1, false), |_, _, _| {
+                let result = run(API, window(config, 0, 1, false), |_, _| {
                     calls += 1;
                     Ok(reply(200, &[], &body.to_string()))
                 })
@@ -745,7 +1046,7 @@ mod tests {
                 }
             }
         }
-        let result = execute_window(API, window(json!({}), 0, 1, false), |_, _, _| {
+        let result = run(API, window(json!({}), 0, 1, false), |_, _| {
             Ok(reply(204, &[], ""))
         })
         .unwrap();
@@ -759,10 +1060,10 @@ mod tests {
         let mut calls = Vec::new();
         let mut rows = Vec::new();
         for (offset, count) in [(0, 15), (15, 1)] {
-            let result = execute_window(
+            let result = run(
                 REPOSITORY,
                 window(config.clone(), offset, count, false),
-                |_, _, source| {
+                |_, source| {
                     calls.push(source.index);
                     let body = match source.index {
                         1 | 15 => issues.to_string(),
@@ -794,7 +1095,7 @@ mod tests {
         let directory = json!([{"type":"file"},{"type":"dir"}]);
         let config =
             json!({"owner":"o","repository":"r","resource":"repository","operation":"getContents"});
-        let result = execute_window(REPOSITORY, window(config, 0, 2, false), |_, _, source| {
+        let result = run(REPOSITORY, window(config, 0, 2, false), |_, source| {
             let body = if source.index == 0 { &file } else { &directory };
             Ok(reply(200, &[], &body.to_string()))
         })
@@ -815,7 +1116,7 @@ mod tests {
             for collect in [true, false] {
                 let config = json!({"resource":"custom","operation":"request","path":"/example","method":"POST","useRawData":raw});
                 let mut calls = 0;
-                let result = execute_window(API, window(config, 0, 5, collect), |_, _, source| {
+                let result = run(API, window(config, 0, 5, collect), |_, source| {
                     calls += 1;
                     match source.index {
                         0 => Ok(reply(403, &[("x-ratelimit-remaining", "0")], "{}")),
@@ -860,7 +1161,7 @@ mod tests {
     #[test]
     fn item_limit_spans_windows_and_resets_on_new_execution() {
         let body = format!("[{}]", vec!["0"; MAX_ITEMS].join(","));
-        let first = execute_window(API, window(json!({}), 0, 15, false), |_, _, source| {
+        let first = run(API, window(json!({}), 0, 15, false), |_, source| {
             Ok(reply(
                 200,
                 &[],
@@ -869,11 +1170,11 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(first, NodeResult::Output(rows) if rows.len() == MAX_ITEMS));
-        let send = |_: &Route, _: &Value, _: &Source| Ok(reply(200, &[], " [1]"));
-        let overflow = execute_window(API, window(json!({}), 15, 1, true), send);
+        let send = |_: &host::HttpRequest, _: &Source| Ok(reply(200, &[], " [1]"));
+        let overflow = run(API, window(json!({}), 15, 1, true), send);
         assert!(matches!(overflow, Err(NodeError::Execution(msg)) if msg.contains("100,000")));
         assert_eq!(
-            outputs(execute_window(API, window(json!({}), 0, 1, false), send).unwrap()),
+            outputs(run(API, window(json!({}), 0, 1, false), send).unwrap()),
             [(0, json!({"value":1}))]
         );
     }
@@ -882,7 +1183,7 @@ mod tests {
     fn serialized_bytes_include_brackets_commas_and_utf8_across_windows() {
         // Two objects and two commas leave four bytes plus the outer [].
         let object = format!(r#"{{"x":"{}"}}"#, "é".repeat((MAX_BYTES - 8 - 16) / 4));
-        let first = execute_window(API, window(json!({}), 0, 15, false), |_, _, source| {
+        let first = run(API, window(json!({}), 0, 15, false), |_, source| {
             Ok(reply(
                 200,
                 &[],
@@ -896,7 +1197,7 @@ mod tests {
         .unwrap();
         assert_eq!(2 * object.len() + 6, MAX_BYTES - 2);
         drop(first);
-        let overflow = execute_window(API, window(json!({}), 15, 1, true), |_, _, _| {
+        let overflow = run(API, window(json!({}), 15, 1, true), |_, _| {
             Ok(reply(200, &[], "{}"))
         });
         assert!(matches!(overflow, Err(NodeError::Execution(msg)) if msg.contains("16 MiB")));
@@ -1233,35 +1534,479 @@ mod tests {
                     .iter()
                     .all(|o| o["parents"].as_array().unwrap().len() == 1)
             );
-            let ids = |options: &Value| {
-                let mut ids: Vec<String> = options
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|o| o["value"].as_str().unwrap().into())
-                    .collect();
-                ids.sort();
-                ids
-            };
             let old = old["fields"].as_array().unwrap();
-            assert_eq!(ids(&fields[1]["options"]), ids(&old[0]["options"]));
+            for released in old[0]["options"].as_array().unwrap() {
+                assert!(options.iter().any(|o| o["value"] == released["value"]));
+            }
             assert_eq!(fields[1]["default"], old[0]["default"]);
-            // Only help text and the DELETE confirmation may differ.
-            let settings = |fields: &[Value]| -> Vec<Value> {
-                fields
-                    .iter()
-                    .filter(|f| f["name"] != "confirm")
-                    .cloned()
-                    .map(|mut f| {
-                        let field = f.as_object_mut().unwrap();
-                        field.remove("description");
-                        field.remove("placeholder");
-                        f
-                    })
-                    .collect()
-            };
-            assert_eq!(settings(&fields[2..]), settings(&old[1..]));
+            // Released fields keep their order and settings. New operations may
+            // show them too, and help text may change.
+            let mut position = 1;
+            for released in old[1..].iter().filter(|f| f["name"] != "baseUrl") {
+                let index = fields.iter().position(|f| f["name"] == released["name"]);
+                assert!(index.unwrap() > position, "{released}");
+                position = index.unwrap();
+                let mut released = released.clone();
+                let mut field = fields[position].clone();
+                for field in [&mut released, &mut field] {
+                    let field = field.as_object_mut().unwrap();
+                    field.remove("description");
+                    field.remove("placeholder");
+                    // The label of the custom path named only github.com.
+                    if field["name"] == "path" {
+                        field.remove("label");
+                    }
+                }
+                let shown = |field: &mut Value| -> Vec<String> {
+                    field["showIf"]["operation"]
+                        .take()
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|id| id.as_str().unwrap().into())
+                        .collect()
+                };
+                if released.get("showIf").is_some() {
+                    let now = shown(&mut field);
+                    assert!(shown(&mut released).iter().all(|id| now.contains(id)));
+                }
+                assert_eq!(field, released);
+            }
         }
+    }
+
+    #[test]
+    fn shipped_forms_match_the_catalog() {
+        for (kind, name) in [(REPOSITORY, "repository"), (API, "api")] {
+            let form = catalog::schema(kind).unwrap().to_string();
+            if std::env::var_os("UPDATE_FORMS").is_some() {
+                let path = format!("{}/src/forms/{name}.json", env!("CARGO_MANIFEST_DIR"));
+                std::fs::write(path, form).unwrap();
+            } else {
+                assert!(
+                    catalog::form(kind) == form,
+                    "run UPDATE_FORMS=1 cargo test --locked shipped_forms"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_and_form_agree() {
+        let mut known = Vec::new();
+        for kind in [REPOSITORY, API] {
+            let schema = catalog::schema(kind).unwrap();
+            let fields = schema["fields"].as_array().unwrap();
+            let shown = |name: &str, id: &str| {
+                fields.iter().any(|f| {
+                    f["name"] == name
+                        && f["showIf"]["operation"]
+                            .as_array()
+                            .is_none_or(|ids| ids.iter().any(|v| v == id))
+                })
+            };
+            let mut ids = std::collections::HashSet::new();
+            for resource in catalog::resources(kind).unwrap() {
+                for o in resource.operations {
+                    assert!(ids.insert(o.id), "{}", o.id);
+                    known.push(o.id);
+                    for input in o.inputs() {
+                        assert!(shown(input, o.id), "{}: {input}", o.id);
+                    }
+                    assert_eq!(shown("body", o.id), o.payload, "{}", o.id);
+                    assert_eq!(shown("pages", o.id), o.paged(), "{}", o.id);
+                    assert_eq!(
+                        shown("confirm", o.id),
+                        o.deletes() || o.custom(),
+                        "{}",
+                        o.id
+                    );
+                    // Every operation builds a request below its own path.
+                    let mut config = json!({"resource":resource.id,"operation":o.id,"confirm":true,
+                        "owner":"octo","repository":"demo","search":"x","document":"{ viewer { id } }"});
+                    for input in o.inputs().filter(|i| !matches!(*i, "owner" | "repository")) {
+                        config[input] = if o.custom() { "/a" } else { "7" }.into();
+                    }
+                    let req = build(kind, config).unwrap();
+                    let method = if o.custom() { "GET" } else { o.method };
+                    assert_eq!(req.method, method, "{}", o.id);
+                    assert!(req.url.starts_with(BASE), "{}", o.id);
+                    if !o.payload && !o.graphql() {
+                        assert!(req.body.is_none(), "{}", o.id);
+                    }
+                }
+            }
+        }
+        for id in parameters::operations() {
+            assert!(known.contains(&id), "{id}");
+        }
+    }
+
+    #[test]
+    fn form_fields_fill_the_payload() {
+        let send = |settings: Value| -> Result<Value, String> {
+            let mut config = json!({"owner":"o","repository":"r","number":7,"path":"a.txt"});
+            config
+                .as_object_mut()
+                .unwrap()
+                .extend(settings.as_object().unwrap().clone());
+            build(REPOSITORY, config)
+                .map(|req| serde_json::from_slice(&req.body.unwrap_or(b"null".into())).unwrap())
+        };
+        for (settings, expected) in [
+            (
+                json!({"operation":"createIssue","title":"New","content":"Text","labels":"bug, C#,","assignees":["a"],
+                    "body":"{\"title\":\"Old\",\"milestone\":3}","state":"closed","head":"hidden"}),
+                json!({"title":"New","body":"Text","labels":["bug","C#"],"assignees":["a"],"milestone":3}),
+            ),
+            (
+                json!({"operation":"updateIssue","state":"closed","stateReason":"not_planned","title":""}),
+                json!({"state":"closed","state_reason":"not_planned"}),
+            ),
+            (
+                json!({"operation":"addLabels","body":"[\"bug\"]"}),
+                json!(["bug"]),
+            ),
+            (
+                json!({"resource":"pulls","operation":"createPullRequest","head":"f","base":"main","draft":"false"}),
+                json!({"head":"f","base":"main","draft":false}),
+            ),
+            (
+                json!({"resource":"pulls","operation":"mergePullRequest","mergeMethod":"squash"}),
+                json!({"merge_method":"squash"}),
+            ),
+            (
+                json!({"resource":"pulls","operation":"mergePullRequest"}),
+                json!(null),
+            ),
+            (
+                json!({"resource":"repository","operation":"writeFile","fileText":"Café\n","commitMessage":"Add"}),
+                json!({"content":"Q2Fmw6kK","message":"Add"}),
+            ),
+            (
+                json!({"resource":"commits","operation":"createBranch","newBranch":"fix/a","sha":"abc"}),
+                json!({"ref":"refs/heads/fix/a","sha":"abc"}),
+            ),
+            (
+                json!({"resource":"commits","operation":"createTag","newTag":"refs/tags/v1","sha":"abc"}),
+                json!({"ref":"refs/tags/v1","sha":"abc"}),
+            ),
+            (
+                json!({"resource":"actions","operation":"dispatchWorkflow","workflow":"ci.yml","targetRef":"main",
+                    "workflowInputs":"{\"env\":\"test\"}","runDetails":"true"}),
+                json!({"ref":"main","inputs":{"env":"test"},"return_run_details":true}),
+            ),
+        ] {
+            assert_eq!(send(settings.clone()).unwrap(), expected, "{settings}");
+        }
+        for (settings, message) in [
+            (json!({"operation":"updateIssue","state":"done"}), "state"),
+            (
+                json!({"operation":"addLabels","labels":"x","body":"[]"}),
+                "JSON object",
+            ),
+            (
+                json!({"resource":"actions","operation":"dispatchWorkflow","workflow":"1","workflowInputs":"[]"}),
+                "workflowInputs",
+            ),
+        ] {
+            let error = send(settings).unwrap_err();
+            assert!(error.contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn credentials_choose_the_api_address() {
+        let url = |kind: &str, config: Value, credential: Value| {
+            let mut config = config;
+            config["credential"] = credential;
+            build(kind, config).map(|req| req.url)
+        };
+        let server = json!({"type":"enterprise_server","origin":"https://git.example","fields":{}});
+        let cloud =
+            json!({"type":"enterprise_cloud","origin":"https://api.octo.ghe.com","fields":{}});
+        let issues = json!({"owner":"o","repository":"r"});
+        let graphql =
+            json!({"resource":"graphql","operation":"graphql","document":"{ viewer { id } }"});
+        for (credential, rest, query) in [
+            (
+                json!(null),
+                "https://api.github.com",
+                "https://api.github.com/graphql",
+            ),
+            (
+                server,
+                "https://git.example/api/v3",
+                "https://git.example/api/graphql",
+            ),
+            (
+                cloud,
+                "https://api.octo.ghe.com",
+                "https://api.octo.ghe.com/graphql",
+            ),
+        ] {
+            assert_eq!(
+                url(REPOSITORY, issues.clone(), credential.clone()).unwrap(),
+                format!("{rest}/repos/o/r/issues")
+            );
+            assert_eq!(
+                url(API, graphql.clone(), credential.clone()).unwrap(),
+                query
+            );
+            assert_eq!(
+                url(API, json!({}), credential).unwrap(),
+                format!("{rest}/user")
+            );
+        }
+        for (kind, origin, message) in [
+            (
+                "enterprise_server",
+                "https://github.com",
+                "GitHub access token",
+            ),
+            (
+                "enterprise_server",
+                "https://octo.ghe.com",
+                "Enterprise Cloud",
+            ),
+            ("enterprise_cloud", "https://octo.ghe.com", "api.SUBDOMAIN"),
+            ("enterprise_cloud", "https://git.example", "api.SUBDOMAIN"),
+            ("enterprise_server", "", "valid URL"),
+        ] {
+            let error = url(API, json!({}), json!({"type":kind,"origin":origin})).unwrap_err();
+            assert!(error.contains(message), "{error}");
+        }
+        // Saved nodes that kept the former default still run.
+        for saved in ["", BASE, "https://api.github.com/"] {
+            let config = json!({"owner":"o","repository":"r","baseUrl":saved});
+            assert!(build(REPOSITORY, config).is_ok());
+        }
+        for kind in [REPOSITORY, API] {
+            assert!(!catalog::form(kind).contains("baseUrl"));
+        }
+    }
+
+    #[test]
+    fn names_are_encoded_and_deletions_confirmed() {
+        let mut config = json!({"owner":"o","repository":"r","number":7,"operation":"removeLabel","label":"C# / help?"});
+        let req = build(REPOSITORY, config.clone()).unwrap();
+        assert_eq!(
+            req.url,
+            "https://api.github.com/repos/o/r/issues/7/labels/C%23%20%2F%20help%3F"
+        );
+        assert_eq!((req.method.as_str(), req.body), ("DELETE", None));
+        config = json!({"owner":"o","repository":"r","resource":"commits","operation":"deleteBranch","branch":"fix/#12"});
+        let error = build(REPOSITORY, config.clone()).unwrap_err();
+        assert!(error.contains("confirm"), "{error}");
+        config["confirm"] = json!(true);
+        assert_eq!(
+            build(REPOSITORY, config.clone()).unwrap().url,
+            "https://api.github.com/repos/o/r/git/refs/heads/fix/%2312"
+        );
+        for branch in ["", "/", "../tags/v1", "a//b"] {
+            config["branch"] = json!(branch);
+            assert!(build(REPOSITORY, config.clone()).is_err(), "{branch}");
+        }
+        for (operation, id) in [("deleteRelease", "latest"), ("deleteReleaseAsset", "")] {
+            let config = json!({"owner":"o","repository":"r","resource":"releases","operation":operation,
+                "releaseId":id,"assetId":id,"confirm":true});
+            assert!(build(REPOSITORY, config).is_err());
+        }
+    }
+
+    #[test]
+    fn pages_follow_links_without_leaving_the_route() {
+        let base = json!({"owner":"o","repository":"r","pages":"3"});
+        let mut urls = Vec::new();
+        let mut send = |req: &host::HttpRequest, _: &Source| {
+            urls.push(req.url.clone());
+            let page = urls.len();
+            let link = format!(
+                r#"<https://api.github.com/repositories/1/issues?per_page=100&after=a%2C{page}>; rel="next", <https://x>; rel="last""#
+            );
+            Ok(reply(
+                200,
+                &[("link", &link)],
+                &json!([{"n": page}, {"n": page}]).to_string(),
+            ))
+        };
+        let rows = outputs(run(REPOSITORY, window(base.clone(), 0, 1, false), &mut send).unwrap());
+        assert_eq!(
+            rows.iter().map(|(_, v)| v["n"].clone()).collect::<Vec<_>>(),
+            [1, 1, 2, 2, 3, 3]
+        );
+        assert_eq!(
+            urls,
+            [
+                "https://api.github.com/repos/o/r/issues?per_page=100",
+                "https://api.github.com/repos/o/r/issues?per_page=100&after=a%2C1",
+                "https://api.github.com/repos/o/r/issues?per_page=100&after=a%2C2",
+            ]
+        );
+
+        // Full mode keeps one item and reports whether more pages exist.
+        let mut config = base.clone();
+        config["useRawData"] = json!(true);
+        config["query"] = json!([{"name":"per_page","value":"2"}]);
+        for (last, more) in [(2, false), (9, true)] {
+            let mut calls = 0;
+            let rows = outputs(
+                run(REPOSITORY, window(config.clone(), 0, 1, false), |req, _| {
+                    calls += 1;
+                    assert!(req.url.contains("per_page=2") && !req.url.contains("100"));
+                    let link = format!(
+                        r#"<https://api.github.com/x?per_page=2&page={}>; rel="next""#,
+                        calls + 1
+                    );
+                    let headers: &[_] = if calls < last {
+                        &[("link", link.as_str())]
+                    } else {
+                        &[]
+                    };
+                    Ok(reply(200, headers, "[1]"))
+                })
+                .unwrap(),
+            );
+            let item = &rows[0].1;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(item["hasMore"], more);
+            assert_eq!(item["pagesFetched"], calls);
+            assert_eq!(item["body"].as_array().unwrap().len(), calls);
+        }
+
+        // A later failure fails the input instead of returning part of a list.
+        let mut calls = 0;
+        let result = run(REPOSITORY, window(base.clone(), 0, 1, true), |_, _| {
+            calls += 1;
+            let link = r#"<https://api.github.com/x?page=2>; rel="next""#;
+            Ok(if calls == 1 {
+                reply(200, &[("link", link)], "[1]")
+            } else {
+                reply(500, &[], "{}")
+            })
+        })
+        .unwrap();
+        let NodeResult::Output(rows) = result else {
+            panic!()
+        };
+        assert!(matches!(rows.as_slice(), [Outcome::Failure(_)]));
+
+        for pages in [json!("0"), json!("101"), json!("x"), json!(3)] {
+            let mut config = base.clone();
+            config["pages"] = pages;
+            assert!(build(REPOSITORY, config).is_err());
+        }
+        let mut config = base;
+        config["pages"] = json!("100");
+        let result = run(REPOSITORY, window(config, 0, 1, false), |_, _| panic!());
+        assert!(matches!(result, Err(NodeError::Config(msg)) if msg.contains("1024")));
+    }
+
+    #[test]
+    fn wrapped_lists_combine_and_split() {
+        let mut config =
+            json!({"resource":"search","operation":"searchIssues","search":"is:open","pages":"5"});
+        let send = |req: &host::HttpRequest, _: &Source| {
+            let first = !req.url.contains("page=2");
+            let link = r#"<https://api.github.com/search/issues?q=is%3Aopen&page=2>; rel="next""#;
+            let headers: &[_] = if first { &[("link", link)] } else { &[] };
+            let body = json!({"total_count":2,"lexical_fallback_reason":[],"items":[{"id":if first {1} else {2}}]});
+            Ok(reply(200, headers, &body.to_string()))
+        };
+        let rows = outputs(run(API, window(config.clone(), 0, 1, false), send).unwrap());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1["items"], json!([{"id":1},{"id":2}]));
+        assert_eq!(rows[0].1["total_count"], 2);
+        config["splitItems"] = json!(true);
+        let rows = outputs(run(API, window(config.clone(), 0, 1, false), send).unwrap());
+        assert_eq!(rows, [(0, json!({"id":1})), (0, json!({"id":2}))]);
+        config["splitItems"] = json!("true");
+        assert!(run(API, window(config, 0, 1, false), send).is_err());
+    }
+
+    #[test]
+    fn text_results() {
+        let run_one = |resource: &str, operation: &str, raw: bool, body: &str| {
+            let config = json!({"owner":"o","repository":"r","number":1,"path":"a","ref":"main",
+                "resource":resource,"operation":operation,"useRawData":raw});
+            let mut accept = String::new();
+            let result = run(REPOSITORY, window(config, 0, 1, false), |req, _| {
+                accept = req.headers[0].1.clone();
+                Ok(reply(200, &[], body))
+            });
+            let NodeResult::Output(mut rows) = result.unwrap() else {
+                panic!()
+            };
+            let row = match rows.remove(0) {
+                Outcome::Item(item) => Ok(serde_json::from_str::<Value>(&item.item).unwrap()),
+                Outcome::Failure(error) => Err(error.message),
+            };
+            (row, accept)
+        };
+        let (item, accept) = run_one("pulls", "getPullRequestDiff", false, "diff --git");
+        assert_eq!(item.unwrap(), json!({"diff":"diff --git"}));
+        assert_eq!(accept, "application/vnd.github.diff");
+        let (item, _) = run_one("commits", "getCommitDiff", true, "diff --git");
+        assert_eq!(item.unwrap()["body"], "diff --git");
+        let file = r#"{"path":"a","encoding":"base64","content":"Q2Fm\nw6kK"}"#;
+        let (item, _) = run_one("repository", "getFileText", false, file);
+        assert_eq!(item.unwrap()["text"], "Café\n");
+        for body in ["[]", r#"{"encoding":"none","content":""}"#] {
+            let (item, _) = run_one("repository", "getFileText", false, body);
+            assert!(item.unwrap_err().contains("text file"));
+        }
+    }
+
+    #[test]
+    fn graphql_requests_and_errors() {
+        let mut config = json!({"resource":"graphql","operation":"graphql","document":"query { viewer { login } }",
+            "variables":"{\"n\":1}","body":"{\"ignored\":true}"});
+        let req = build(API, config.clone()).unwrap();
+        assert_eq!(
+            (req.method.as_str(), req.url.as_str()),
+            ("POST", "https://api.github.com/graphql")
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&req.body.unwrap()).unwrap(),
+            json!({"query":"query { viewer { login } }","variables":{"n":1}})
+        );
+        let result = run(API, window(config.clone(), 0, 1, false), |_, _| {
+            Ok(reply(200, &[], r#"{"data":{"viewer":{"login":"o"}}}"#))
+        });
+        assert_eq!(
+            outputs(result.unwrap()),
+            [(0, json!({"viewer":{"login":"o"}}))]
+        );
+        let result = run(API, window(config.clone(), 0, 1, false), |_, _| {
+            Ok(reply(
+                200,
+                &[],
+                r#"{"data":null,"errors":[{"message":"No such field"}]}"#,
+            ))
+        });
+        let NodeResult::Output(rows) = result.unwrap() else {
+            panic!()
+        };
+        assert!(
+            matches!(&rows[0], Outcome::Failure(error) if error.message.contains("No such field"))
+        );
+        config["variables"] = json!("[]");
+        assert!(build(API, config).is_err());
+    }
+
+    #[test]
+    fn failures_name_rejected_fields_and_moves() {
+        let body = r#"{"message":"Validation Failed","errors":[{"resource":"Issue","field":"title","code":"missing_field"},{"code":"custom","message":"No commits between main and main"},"plain"]}"#;
+        let error = envelope(reply(422, &[], body), false).unwrap_err();
+        assert!(
+            error.ends_with(
+                "Validation Failed (title: missing_field; No commits between main and main; plain)"
+            ),
+            "{error}"
+        );
+        let moved =
+            envelope(reply(301, &[], r#"{"message":"Moved Permanently"}"#), false).unwrap_err();
+        assert!(moved.contains("renamed"), "{moved}");
     }
 
     #[test]
@@ -1306,7 +2051,7 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .extend(settings.as_object().unwrap().clone());
-            let result = execute_window(kind, window(config, 0, 1, false), |_, _, _| {
+            let result = run(kind, window(config, 0, 1, false), |_, _| {
                 panic!("sent request before validation")
             });
             assert!(
@@ -1321,7 +2066,7 @@ mod tests {
             "confirm":true,"path":"/user/starred/octo/demo"});
         assert_eq!(build(API, confirmed.clone()).unwrap().method, "DELETE");
         let mut calls = 0;
-        execute_window(API, window(confirmed, 0, 3, false), |_, _, _| {
+        run(API, window(confirmed, 0, 3, false), |_, _| {
             calls += 1;
             Ok(reply(204, &[], ""))
         })

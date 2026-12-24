@@ -16,6 +16,7 @@ ITEM = {
     "labels": "Café & Co",
     "data": {"title": "Investigate", "labels": ["bug"]},
 }
+DIFF = "diff --git a/README.md b/README.md\n"
 BODY = [
     {"number": 42, "title": "Investigate", "body": "Details", "state": "open"},
     {"number": 43, "body": None, "state": "closed"},
@@ -47,6 +48,11 @@ LIST = dict(
     ],
 )
 P = "/repos/octo/demo"
+# credential type, URL, connection test, REST root, GraphQL path
+ENTERPRISE = [
+    ("GitHub Enterprise Server access token", "https://github.example.com", "/api/v3/meta", "/api/v3", "/api/graphql"),
+    ("GitHub Enterprise Cloud (ghe.com) access token", "https://api.octocorp.ghe.com", "/meta", "", "/graphql"),
+]
 
 
 def smoke(kind, recipe):
@@ -135,6 +141,7 @@ def review_upgrades(call, kind, account, baseline):
     old_kind, old_account = baseline
     for name, config, resource in [
         ("issue", dict(NUMBER, operation="getIssue"), None),
+        ("issue with former base URL", dict(NUMBER, operation="getIssue", baseUrl=ORIGIN), None),
         ("pull request without resource", dict(NUMBER, operation="getPullRequest"), None),
         ("pull request", dict(NUMBER, operation="getPullRequest"), "pulls"),
     ]:
@@ -151,7 +158,10 @@ def review_upgrades(call, kind, account, baseline):
         }])
         (diagnostic,) = review["diagnostics"]
         print("review", name, "->", diagnostic["status"], diagnostic.get("reasons", []), flush=True)
-        assert (diagnostic["status"] == "Ready") == (name != "pull request without resource"), diagnostic
+        assert (diagnostic["status"] == "Ready") == (
+            name not in ("pull request without resource", "issue with former base URL")), diagnostic
+        if "baseUrl" in config:
+            assert diagnostic["reasons"] == ["Remove or map baseUrl"], diagnostic
         if resource:
             original = flow["nodes"]
             published = call("VersionService/PublishFlow", flowId=flow["id"], expectedDraftVersion=flow["draftVersion"],
@@ -242,6 +252,32 @@ CASES = [
      ("GET", "/orgs/acme/repos?type=public"), True, None),
     ("delete", "api", {"resource": "custom", "operation": "request", "method": "DELETE", "confirm": True,
                        "path": "/user/starred/octo/demo"}, 2, ("DELETE", "/user/starred/octo/demo"), True, None),
+    ("form fields", "repo", dict(REPO, resource="issues", operation="createIssue", title="{{ $json.data.title }}",
+                                 content="Details", labels="{{ $json.data.labels }}", assignees="octocat, hubot"), 1,
+     ("POST", P + "/issues"), True, None),
+    ("merge", "repo", dict(NUMBER, resource="pulls", operation="mergePullRequest", mergeMethod="squash"), 1,
+     ("PUT", P + "/pulls/42/merge"), True, None),
+    ("diff", "repo", dict(NUMBER, resource="pulls", operation="getPullRequestDiff"), 1, ("GET", P + "/pulls/42"), True, None),
+    ("file text", "repo", dict(REPO, resource="repository", operation="getFileText", path="docs/read me.md"), 1,
+     ("GET", P + "/contents/docs/read%20me.md"), True, None),
+    ("write file", "repo", dict(REPO, resource="repository", operation="writeFile", path="notes/#1.md", fileText=FILE,
+                                commitMessage="Add {{ $json.number }}", targetBranch="main"), 1,
+     ("PUT", P + "/contents/notes/%231.md"), True, None),
+    ("delete branch", "repo", dict(REPO, resource="commits", operation="deleteBranch", branch="fix/{{ $json.number }}",
+                                   confirm=True), 2, ("DELETE", P + "/git/refs/heads/fix/42"), True, None),
+    ("unconfirmed branch", "repo", dict(REPO, resource="commits", operation="deleteBranch", branch="fix"), 1, None, False,
+     "confirm"),
+    ("split search", "api", {"resource": "search", "operation": "searchIssues", "search": "is:open", "splitItems": True}, 1,
+     ("GET", "/search/issues?q=is%3Aopen"), True, None),
+    ("graphql", "api", {"resource": "graphql", "operation": "graphql", "document": "query { viewer { login } }",
+                        "variables": '{"number":"{{ $json.number }}"}'}, 1, ("POST", "/graphql"), True, None),
+    ("graphql error", "api", {"resource": "graphql", "operation": "graphql", "document": "query { x }"}, 1,
+     ("POST", "/graphql"), False, "Could not resolve"),
+    ("rejected", "repo", dict(REPO, resource="issues", operation="createIssue"), 1, ("POST", None), False,
+     "title: missing_field"),
+    ("pages", "repo", dict(REPO, resource="issues", operation="issues", pages="5"), 1, ("GET", None), True, None),
+    ("all pages", "repo", dict(REPO, resource="issues", operation="issues", pages="100"), 1, ("GET", None), True, None),
+    ("too many pages", "repo", dict(REPO, resource="issues", operation="issues", pages="100"), 11, None, False, "1024 requests"),
     ("unconfirmed", "api", {"resource": "custom", "operation": "request", "method": "DELETE",
                             "path": "/user/starred/octo/demo"}, 1, None, False, "confirm"),
     ("absolute", "api", {"resource": "custom", "operation": "request", "path": "https://evil.example/x"}, 1, None, False, "relative"),
@@ -250,7 +286,7 @@ CASES = [
     ("dot", "repo", dict(LIST, repository=".."), 1, None, False, "dot segments"),
     ("bad number", "repo", dict(NUMBER, resource="issues", operation="getIssue", number="abc"), 1, None, False, "number"),
     ("malformed", "repo", dict(REPO, resource="issues", operation="createIssue", body="{"), 1, None, False, "JSON"),
-    ("wrong base", "repo", dict(LIST, baseUrl="https://other.invalid"), 1, None, False, "api.github.com"),
+    ("wrong base", "repo", dict(LIST, baseUrl="https://other.invalid"), 1, None, False, "Enterprise credential"),
     ("revoked", "repo", LIST, 1, ("GET", None), False, "rejected the credential"),
     ("exhausted", "repo", LIST, 1, ("GET", None), False, "resets at 2026-01-01T00:00:00Z"),
     ("secondary", "api", {}, 1, ("GET", None), False, "retry after 60 seconds"),
@@ -374,21 +410,37 @@ def check(api, args):
 
     def respond(method, path, headers, raw):
         calls.append((method, path, headers.get("Content-Type"), raw))
-        assert headers["x-fixture-origin"] == ORIGIN
+        assert headers["x-fixture-origin"] == state.get("origin", ORIGIN), headers["x-fixture-origin"]
         assert headers["Authorization"] == "Bearer " + TOKEN, headers.get("Authorization")
         if state["legacy"]:
             return 200, BODY, {"Link": LINK}
         if "X-GitHub-Api-Version" not in headers:
             # Host-side pre-save credential test against the fixed test path.
-            assert method == "GET" and path == "/rate_limit", (method, path)
+            assert method == "GET" and path == state.get("test", "/rate_limit"), (method, path)
             seen.append(headers.get("User-Agent"))
             if state["mode"] == "revoked":
                 return 401, {"message": "Bad credentials " + TOKEN}
             return 200, {"resources": {}}, RATE
-        assert headers["Accept"] == "application/vnd.github+json"
+        diff = state["mode"] == "diff"
+        assert headers["Accept"] == ("application/vnd.github.diff" if diff else "application/vnd.github+json")
         assert headers["X-GitHub-Api-Version"] == "2022-11-28"
-        assert headers["User-Agent"] in ("wormation-plugin-github/2.0.0", "wormation-plugin-github/3.0.0")
+        assert headers["User-Agent"] in ("wormation-plugin-github/2.0.0", "wormation-plugin-github/3.1.0")
         mode = state["mode"]
+        if mode == "diff":
+            return 200, DIFF.encode()
+        if mode in ("pages", "all pages"):
+            # GitHub links to the numeric repository path.
+            last = 100 if mode == "all pages" else 2
+            page = len(calls)
+            link = f'<{ORIGIN}/repositories/1/issues?per_page=100&page={page + 1}>; rel="next"'
+            return 200, [{"page": page}] * 100, dict(RATE, **({"Link": link} if page < last else {}))
+        if mode == "graphql":
+            return 200, {"data": {"viewer": {"login": "octo"}}}
+        if mode == "graphql error":
+            return 200, {"data": None, "errors": [{"type": "NOT_FOUND", "message": "Could not resolve"}]}
+        if mode == "rejected":
+            return 422, {"message": "Validation Failed",
+                         "errors": [{"resource": "Issue", "field": "title", "code": "missing_field"}]}
         if mode == "linked":
             index = int(path.split("/")[3].removeprefix("repo"))
             return 200, BODY[:min(index, 2)], RATE
@@ -423,7 +475,7 @@ def check(api, args):
             return 204, b""
         if path.endswith("/contents"):
             return 200, DIRECTORY, RATE
-        if "/contents/" in path:
+        if method == "GET" and "/contents/" in path:
             return 200, FILE_BODY, RATE
         if path.startswith("/search/"):
             return 200, SEARCH, RATE
@@ -482,25 +534,26 @@ def check(api, args):
             calls.clear()
 
         plugin = api.install(call, args.bundle, "wormation/plugin-github" if args.marketplace else None)
-        assert plugin["version"] == "3.0.0"
+        assert plugin["version"] == "3.1.0"
         component = base64.b64decode(json.loads(args.bundle.read_bytes())["component"])
         if not args.marketplace:
             assert component == Path("plugin.wasm").read_bytes()
         digest = hashlib.sha256(component).hexdigest()
-        assert all(k.endswith("@3.0.0:" + digest) for k in plugin["kinds"])
+        assert all(k.endswith("@3.1.0:" + digest) for k in plugin["kinds"])
         kinds = {
             "repo": next(k for k in plugin["kinds"] if ".github.repository@" in k),
             "api": next(k for k in plugin["kinds"] if ".github.api@" in k),
         }
-        (request,) = plugin["credentialRequests"]
-        recipe = request["id"]
+        recipes = {request["label"]: request["id"] for request in plugin["credentialRequests"]}
+        assert len(recipes) == 3, recipes
+        recipe = recipes["GitHub access token"]
         activation = {
             "package": "github",
             "version": plugin["version"],
             "installation": plugin["installation"],
             "enabled": True,
             "hosts": ["api.github.com"],
-            "approvedTypes": [recipe],
+            "approvedTypes": list(recipes.values()),
             "acknowledgeUnsigned": True,
         }
         call("PluginService/SetPluginActivation", **activation)
@@ -533,6 +586,32 @@ def check(api, args):
             print("credential test", mode, "->", outcome.split("|")[0], "user-agent:", seen[-1], flush=True)
         state["mode"] = "ok"
 
+        for label, origin, test, root, graphql in ENTERPRISE:
+            state.update(origin=origin, test=test)
+            calls.clear()
+            enterprise = call("CredentialService/CreateCredential", name=label, type=recipes[label],
+                              fields={"origin": origin, "token": TOKEN})["credential"]["id"]
+            job = call("CredentialService/TestCredential", id=enterprise)["jobId"]
+
+            def tested(job=job):
+                return call.sql(f"SELECT status FROM credential_jobs WHERE id='{job}'") in ("succeeded", "failed")
+
+            api.cutover.ready(tested)
+            assert call.sql(f"SELECT status FROM credential_jobs WHERE id='{job}'") == "succeeded"
+            assert [c[1] for c in calls] == [test], calls
+            calls.clear()
+            state["mode"] = "pages"
+            result = api.run(call, kinds["repo"], dict(REPO, credential=enterprise, pages="5"), [ITEM])
+            assert result["status"] == "succeeded", result.get("error")
+            state["mode"] = "graphql"
+            result = api.run(call, kinds["api"], {"resource": "graphql", "operation": "graphql",
+                             "document": "{ viewer { login } }", "credential": enterprise}, [ITEM])
+            assert result["status"] == "succeeded", result.get("error")
+            state["mode"] = "ok"
+            assert [c[1] for c in calls] == [f"{root}{P}/issues?per_page=100", f"{root}{P}/issues?per_page=100&page=2", graphql], calls
+            print(label, "->", origin + root, flush=True)
+        del state["origin"], state["test"]
+
         calls.clear()
         for kind in kinds.values():
             deny_retry(call, kind, dict(REPO, credential=account))
@@ -544,34 +623,50 @@ def check(api, args):
             calls.clear()
             listed = call("PluginService/ListPluginCredentials", package="github", version=plugin["version"])
             (candidate,) = [c for c in listed["candidates"] if c["id"] == previous_account]
-            change = {"id": candidate["id"], "targetType": candidate["targetType"],
-                      "revision": candidate["revision"], "grant": True}
-            call("PluginService/SetPluginActivation", **dict(activation, changes=[change]))
-            result = api.run(call, kinds["repo"], dict(LIST, credential=previous_account), [ITEM])
-            assert result["status"] == "succeeded" and len(calls) == 1, result.get("error")
-            calls.clear()
-            print("reused the 2.0.0 credential", flush=True)
+            # Accepting URLs from Enterprise credentials changes the package's
+            # destination policy, which the host compares for every type.
+            assert "destination policy" in candidate["reason"], candidate
+            assert not calls
+            print("2.0.0 credential needs to be created again", flush=True)
 
-        for name, kind, config, count, expected, ok, fragment in CASES:
+        part, parts = args.part
+        for name, kind, config, count, expected, ok, fragment in CASES[part - 1::parts]:
             state["mode"] = name
             calls.clear()
             result = api.run(call, kinds[kind], dict(config, credential=account), [ITEM] * count)
             text = json.dumps(result, ensure_ascii=False)
             assert TOKEN not in text, name
             assert result["status"] == ("succeeded" if ok else "failed"), (name, result.get("error"))
-            expected_calls = 1 if name == "lost write" else count if expected else 0
+            pages = {"pages": 2, "all pages": 100}
+            expected_calls = pages.get(name, 1 if name == "lost write" else count if expected else 0)
             assert len(calls) == expected_calls, (name, len(calls))
             if expected and expected[1]:
                 assert all((c[0], c[1]) == expected for c in calls), (name, calls)
             if fragment:
                 assert fragment in text, (name, result.get("error"))
-            if expected and expected[0] != "GET" and name not in ("custom", "delete"):
+            if expected and expected[0] != "GET" and name not in ("custom", "delete", "delete branch"):
                 assert calls[0][2] == "application/json", (name, calls[0])
-            if name in ("custom", "delete"):
+            if name in ("custom", "delete", "delete branch"):
                 assert not calls[0][3] and calls[0][2] is None, calls[0]
             rows = json.loads(result.get("itemsJson") or "[]")
             if name == "create":
                 assert json.loads(calls[0][3]) == ITEM["data"]
+            sent = {
+                "form fields": {"title": "Investigate", "body": "Details", "labels": ["bug"], "assignees": ["octocat", "hubot"]},
+                "merge": {"merge_method": "squash"},
+                "write file": {"content": base64.b64encode(FILE.encode()).decode(), "message": "Add 42", "branch": "main"},
+                "graphql": {"query": "query { viewer { login } }", "variables": {"number": "42"}},
+            }
+            if name in sent:
+                assert json.loads(calls[0][3]) == sent[name], (name, calls[0])
+            if name in pages:
+                suffix = lambda page: f"&page={page}" if page > 1 else ""
+                assert [c[1] for c in calls] == [
+                    f"{P}/issues?per_page=100{suffix(page)}" for page in range(1, pages[name] + 1)]
+                # The API previews 50 rows, so check the stored output.
+                stored = call.sql("SELECT item_count, items->0->>'page', items->-1->>'page' FROM node_run_outputs o "
+                                  "JOIN runs r ON r.id=o.run_id WHERE o.node_id='step' ORDER BY r.created_at DESC LIMIT 1")
+                assert stored == f"{pages[name] * 100}|1|{pages[name]}", (name, stored)
             if name == "full list":
                 assert len(rows) == 1 and rows[0]["status"] == 200
                 assert rows[0]["body"] == BODY and rows[0]["headers"]["link"] == LINK
@@ -592,7 +687,10 @@ def check(api, args):
             elif ok:
                 expected_rows = {
                     "issue": [BODY[0]], "contents": [FILE_BODY], "directory": DIRECTORY,
-                    "dispatch": [{}], "delete": [{}] * count, "search": [SEARCH], "search repos": [SEARCH], "empty": [],
+                    "dispatch": [{}], "delete": [{}] * count, "delete branch": [{}] * count,
+                    "diff": [{"diff": DIFF}], "file text": [dict(FILE_BODY, text=FILE)], "split search": BODY,
+                    "graphql": [{"viewer": {"login": "octo"}}],
+                    "pages": [{"page": 1}] * 50, "all pages": [{"page": 1}] * 50, "search": [SEARCH], "search repos": [SEARCH], "empty": [],
                     "mixed": [{"id": 1}, {"value": 2}, {"value": None}, {"value": [3]}, {"value": 2}],
                 }.get(name, BODY * count if expected[0] == "GET" else [BODY[0]])
                 assert rows == expected_rows, (name, rows)
@@ -688,8 +786,12 @@ if __name__ == "__main__":
     parser.add_argument("--previous", type=Path, help="v0.1.x bundle: check pinning and the upgrade review")
     parser.add_argument("--baseline", type=Path, help="v2.0.0 bundle: compare full output, upgrade drafts and roll back")
     parser.add_argument("--export-smoke", type=Path)
+    parser.add_argument("--part", type=lambda value: tuple(map(int, value.split("/"))), default=(1, 1), metavar="N/M",
+                        help="run every Mth case starting at the Nth; the other checks always run")
     parser.add_argument("--marketplace", action="store_true")
     args = parser.parse_args()
+    if len(args.part) != 2 or not 1 <= args.part[0] <= args.part[1]:
+        parser.error("--part expects N/M with 1 <= N <= M")
     sys.path.insert(0, str(args.wormation.resolve() / "crates/plugin-host/fixtures"))
     import integration
 

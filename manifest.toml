@@ -1,17 +1,18 @@
 id = "github"
-version = "3.0.0"
+version = "3.1.0"
 kinds = ["github.repository", "github.api"]
 hosts = ["api.github.com"]
+hosts_from_credentials = true
 icon = "brand:github"
 protocol = "0.3.0"
 
 [execution."github.repository"]
 automatic_retry = false
-requires = ["expressions", "batch", "http", "http-body-10m", "dependent-choices"]
+requires = ["expressions", "batch", "http", "http-body-10m", "paged-reads", "extended-pages", "dependent-choices"]
 
 [execution."github.api"]
 automatic_retry = false
-requires = ["expressions", "batch", "http", "http-body-10m", "dependent-choices"]
+requires = ["expressions", "batch", "http", "http-body-10m", "paged-reads", "extended-pages", "dependent-choices"]
 
 [[credential_types]]
 id = "token"
@@ -21,7 +22,35 @@ fields = [{ name = "token", label = "Personal access or installation token", sec
 auth = { kind = "bearer", token = "token" }
 test_path = "/rate_limit"
 
+[[credential_types]]
+id = "enterprise_server"
+label = "GitHub Enterprise Server access token"
+expose = true
+service_url = { label = "GitHub Enterprise Server URL", placeholder = "https://github.example.com", description = "The address you open in the browser, without /api/v3." }
+fields = [{ name = "token", label = "Personal access or installation token", secret = true }]
+auth = { kind = "bearer", token = "token" }
+test_path = "/api/v3/meta"
+
+[[credential_types]]
+id = "enterprise_cloud"
+label = "GitHub Enterprise Cloud (ghe.com) access token"
+expose = true
+service_url = { label = "API URL", placeholder = "https://api.octocorp.ghe.com", description = "Only for enterprises on their own ghe.com address. For github.com use GitHub access token." }
+fields = [{ name = "token", label = "Personal access or installation token", secret = true }]
+auth = { kind = "bearer", token = "token" }
+test_path = "/meta"
+
 [[credential_bindings]]
 type = "token"
+kinds = ["github.repository", "github.api"]
+required = true
+
+[[credential_bindings]]
+type = "enterprise_server"
+kinds = ["github.repository", "github.api"]
+required = true
+
+[[credential_bindings]]
+type = "enterprise_cloud"
 kinds = ["github.repository", "github.api"]
 required = true
