@@ -5,6 +5,8 @@ use std::cell::Cell;
 use url::Url;
 use wormation_plugin_sdk::guest_v3::{self as api, *};
 
+mod catalog;
+
 const REPOSITORY: &str = "github.repository";
 const API: &str = "github.api";
 const BASE: &str = "https://api.github.com";
@@ -34,7 +36,7 @@ struct Route {
     contents: bool,
 }
 
-fn descriptor(kind: &str, name: &str, description: &str, schema: &str) -> Descriptor {
+fn descriptor(kind: &str, name: &str, description: &str) -> Descriptor {
     Descriptor {
         kind: kind.into(),
         display_name: name.into(),
@@ -46,7 +48,9 @@ fn descriptor(kind: &str, name: &str, description: &str, schema: &str) -> Descri
         dynamic_outputs: false,
         automatic_retry: false,
         requires: vec![Capability::Batch, Capability::Http, Capability::Expressions],
-        config_schema: schema.into(),
+        config_schema: catalog::schema(kind)
+            .expect("valid operation catalog")
+            .to_string(),
     }
 }
 
@@ -57,13 +61,11 @@ impl api::exports::wormation::node::node::Guest for GitHub {
                 REPOSITORY,
                 "GitHub",
                 "Read and change repositories, issues, pull requests, releases and Actions workflows.",
-                include_str!("repository.json"),
             ),
             descriptor(
                 API,
                 "GitHub API",
                 "Read the signed-in account and rate limit, search GitHub or call any REST endpoint.",
-                include_str!("api.json"),
             ),
         ]
     }
@@ -144,78 +146,12 @@ fn execute_window(
     Ok(NodeResult::Output(rows))
 }
 
-fn route(kind: &str, operation: &str, config: &Value) -> Option<Route> {
-    let repo = |method, rest: &[Part]| {
-        let mut parts = vec![Lit("repos"), Field("owner"), Field("repository")];
-        parts.extend_from_slice(rest);
-        (method, parts)
-    };
-    let (method, parts) = match (kind, operation) {
-        (REPOSITORY, "getRepository") => repo("GET", &[]),
-        (REPOSITORY, "listBranches") => repo("GET", &[Lit("branches")]),
-        (REPOSITORY, "getContents") => repo("GET", &[Lit("contents"), Path("path")]),
-        (REPOSITORY, "listReleases") => repo("GET", &[Lit("releases")]),
-        (REPOSITORY, "getLatestRelease") => repo("GET", &[Lit("releases"), Lit("latest")]),
-        (REPOSITORY, "issues") => repo("GET", &[Lit("issues")]),
-        (REPOSITORY, "getIssue") => repo("GET", &[Lit("issues"), Field("number")]),
-        (REPOSITORY, "createIssue") => repo("POST", &[Lit("issues")]),
-        (REPOSITORY, "updateIssue") => repo("PATCH", &[Lit("issues"), Field("number")]),
-        (REPOSITORY, "listIssueComments") => {
-            repo("GET", &[Lit("issues"), Field("number"), Lit("comments")])
-        }
-        (REPOSITORY, "createIssueComment") => {
-            repo("POST", &[Lit("issues"), Field("number"), Lit("comments")])
-        }
-        (REPOSITORY, "addLabels") => repo("POST", &[Lit("issues"), Field("number"), Lit("labels")]),
-        (REPOSITORY, "pullRequests") => repo("GET", &[Lit("pulls")]),
-        (REPOSITORY, "getPullRequest") => repo("GET", &[Lit("pulls"), Field("number")]),
-        (REPOSITORY, "createPullRequest") => repo("POST", &[Lit("pulls")]),
-        (REPOSITORY, "listPullRequestFiles") => {
-            repo("GET", &[Lit("pulls"), Field("number"), Lit("files")])
-        }
-        (REPOSITORY, "listPullRequestReviews") => {
-            repo("GET", &[Lit("pulls"), Field("number"), Lit("reviews")])
-        }
-        (REPOSITORY, "listWorkflowRuns") => repo("GET", &[Lit("actions"), Lit("runs")]),
-        (REPOSITORY, "dispatchWorkflow") => repo(
-            "POST",
-            &[
-                Lit("actions"),
-                Lit("workflows"),
-                Field("workflow"),
-                Lit("dispatches"),
-            ],
-        ),
-        (API, "getAuthenticatedUser") => ("GET", vec![Lit("user")]),
-        (API, "getRateLimit") => ("GET", vec![Lit("rate_limit")]),
-        (API, "searchIssues") => ("GET", vec![Lit("search"), Lit("issues")]),
-        (API, "searchRepositories") => ("GET", vec![Lit("search"), Lit("repositories")]),
-        (API, "request") => {
-            let method = match config["method"].as_str().unwrap_or("GET") {
-                "GET" => "GET",
-                "POST" => "POST",
-                "PATCH" => "PATCH",
-                "PUT" => "PUT",
-                "DELETE" => "DELETE",
-                _ => return None,
-            };
-            (method, vec![Path("path")])
-        }
-        _ => return None,
-    };
-    Some(Route {
-        method,
-        parts,
-        search: operation.starts_with("search"),
-        contents: operation == "getContents",
-    })
-}
-
-fn default_operation(kind: &str) -> &'static str {
-    if kind == API {
-        "getAuthenticatedUser"
-    } else {
-        "issues"
+/// Read a literal selector. Only an absent key uses the default.
+fn fixed<'a>(config: &'a Value, key: &str, default: &'a str) -> Result<&'a str, String> {
+    match config.get(key) {
+        None => Ok(default),
+        Some(Value::String(value)) => Ok(value),
+        Some(_) => Err(format!("select a fixed `{key}`")),
     }
 }
 
@@ -228,10 +164,51 @@ fn validate(kind: &str, config: &Value) -> Result<Route, String> {
     {
         return Err("Use https://api.github.com for GitHub".into());
     }
-    let operation = config["operation"]
-        .as_str()
-        .unwrap_or(default_operation(kind));
-    let route = route(kind, operation, config).ok_or("select a supported operation and method")?;
+    let resources = catalog::resources(kind).ok_or("unknown GitHub node")?;
+    let id = fixed(config, "resource", resources[0].id)?;
+    let resource = resources
+        .iter()
+        .find(|r| r.id == id)
+        .ok_or("select a supported GitHub `resource`")?;
+    // Never fall back to another resource's first operation.
+    let id = fixed(config, "operation", resources[0].operations[0].id)?;
+    let operation = resource
+        .operations
+        .iter()
+        .find(|o| o.id == id)
+        .ok_or_else(|| {
+            format!(
+                "select an `operation` that belongs to resource `{}`",
+                resource.id
+            )
+        })?;
+    let method = if operation.method == "CUSTOM" {
+        let method = fixed(config, "method", "GET")?;
+        let method = catalog::METHODS
+            .into_iter()
+            .find(|m| *m == method)
+            .ok_or("select a supported `method`")?;
+        if method == "DELETE" && config["confirm"] != true {
+            return Err("enable `confirm` to send a DELETE request".into());
+        }
+        method
+    } else {
+        operation.method
+    };
+    let route = Route {
+        method,
+        parts: operation
+            .path
+            .split('/')
+            .map(|part| match part.split_at(1) {
+                (":", name) => Field(name),
+                ("*", name) => Path(name),
+                _ => Lit(part),
+            })
+            .collect(),
+        search: operation.search(),
+        contents: operation.id == "getContents",
+    };
     let mut required: Vec<&str> = route
         .parts
         .iter()
@@ -746,7 +723,8 @@ mod tests {
             (json!(""), json!([{"value":""}])),
         ] {
             for raw in [None, Some(false), Some(true)] {
-                let mut config = json!({"operation":"request","path":"/example"});
+                let mut config =
+                    json!({"resource":"custom","operation":"request","path":"/example"});
                 if let Some(flag) = raw {
                     config["useRawData"] = flag.into();
                 }
@@ -814,7 +792,8 @@ mod tests {
     fn contents_only_adds_decoded_text_in_full_mode() {
         let file = json!({"encoding":"base64","content":"Q2Fm\nw6kK"});
         let directory = json!([{"type":"file"},{"type":"dir"}]);
-        let config = json!({"owner":"o","repository":"r","operation":"getContents"});
+        let config =
+            json!({"owner":"o","repository":"r","resource":"repository","operation":"getContents"});
         let result = execute_window(REPOSITORY, window(config, 0, 2, false), |_, _, source| {
             let body = if source.index == 0 { &file } else { &directory };
             Ok(reply(200, &[], &body.to_string()))
@@ -834,7 +813,7 @@ mod tests {
     fn failures_keep_sources_and_stop_unless_collecting() {
         for raw in [true, false] {
             for collect in [true, false] {
-                let config = json!({"operation":"request","path":"/example","method":"POST","useRawData":raw});
+                let config = json!({"resource":"custom","operation":"request","path":"/example","method":"POST","useRawData":raw});
                 let mut calls = 0;
                 let result = execute_window(API, window(config, 0, 5, collect), |_, _, source| {
                     calls += 1;
@@ -955,32 +934,49 @@ mod tests {
     fn repository_routes() {
         let base = json!({"owner":"octo","repository":"demo","number":"42","workflow":"ci.yml",
             "path":"docs/read me.md","body":"{\"title\":\"x\"}"});
-        for (operation, method, path) in [
-            ("getRepository", "GET", ""),
-            ("listBranches", "GET", "/branches"),
-            ("getContents", "GET", "/contents/docs/read%20me.md"),
-            ("listReleases", "GET", "/releases"),
-            ("getLatestRelease", "GET", "/releases/latest"),
-            ("issues", "GET", "/issues"),
-            ("getIssue", "GET", "/issues/42"),
-            ("createIssue", "POST", "/issues"),
-            ("updateIssue", "PATCH", "/issues/42"),
-            ("listIssueComments", "GET", "/issues/42/comments"),
-            ("createIssueComment", "POST", "/issues/42/comments"),
-            ("addLabels", "POST", "/issues/42/labels"),
-            ("pullRequests", "GET", "/pulls"),
-            ("getPullRequest", "GET", "/pulls/42"),
-            ("createPullRequest", "POST", "/pulls"),
-            ("listPullRequestFiles", "GET", "/pulls/42/files"),
-            ("listPullRequestReviews", "GET", "/pulls/42/reviews"),
-            ("listWorkflowRuns", "GET", "/actions/runs"),
+        for (resource, operation, method, path) in [
+            ("repository", "getRepository", "GET", ""),
+            ("repository", "listBranches", "GET", "/branches"),
             (
+                "repository",
+                "getContents",
+                "GET",
+                "/contents/docs/read%20me.md",
+            ),
+            ("releases", "listReleases", "GET", "/releases"),
+            ("releases", "getLatestRelease", "GET", "/releases/latest"),
+            ("issues", "issues", "GET", "/issues"),
+            ("issues", "getIssue", "GET", "/issues/42"),
+            ("issues", "createIssue", "POST", "/issues"),
+            ("issues", "updateIssue", "PATCH", "/issues/42"),
+            ("issues", "listIssueComments", "GET", "/issues/42/comments"),
+            (
+                "issues",
+                "createIssueComment",
+                "POST",
+                "/issues/42/comments",
+            ),
+            ("issues", "addLabels", "POST", "/issues/42/labels"),
+            ("pulls", "pullRequests", "GET", "/pulls"),
+            ("pulls", "getPullRequest", "GET", "/pulls/42"),
+            ("pulls", "createPullRequest", "POST", "/pulls"),
+            ("pulls", "listPullRequestFiles", "GET", "/pulls/42/files"),
+            (
+                "pulls",
+                "listPullRequestReviews",
+                "GET",
+                "/pulls/42/reviews",
+            ),
+            ("actions", "listWorkflowRuns", "GET", "/actions/runs"),
+            (
+                "actions",
                 "dispatchWorkflow",
                 "POST",
                 "/actions/workflows/ci.yml/dispatches",
             ),
         ] {
             let mut config = base.clone();
+            config["resource"] = json!(resource);
             config["operation"] = json!(operation);
             let req = build(REPOSITORY, config).unwrap();
             assert_eq!(
@@ -993,7 +989,7 @@ mod tests {
         }
         let root = build(
             REPOSITORY,
-            json!({"owner":"o","repository":"r","operation":"getContents","path":""}),
+            json!({"owner":"o","repository":"r","resource":"repository","operation":"getContents","path":""}),
         );
         assert_eq!(
             root.unwrap().url,
@@ -1001,7 +997,7 @@ mod tests {
         );
         let number = build(
             REPOSITORY,
-            json!({"owner":"o","repository":"r","operation":"getIssue","number":7}),
+            json!({"owner":"o","repository":"r","resource":"issues","operation":"getIssue","number":7}),
         );
         assert_eq!(
             number.unwrap().url,
@@ -1009,7 +1005,7 @@ mod tests {
         );
         let default = build(
             REPOSITORY,
-            json!({"owner":"o","repository":"r","operation":"createIssue"}),
+            json!({"owner":"o","repository":"r","resource":"issues","operation":"createIssue"}),
         );
         assert_eq!(default.unwrap().body.unwrap(), b"{}");
     }
@@ -1018,11 +1014,15 @@ mod tests {
     fn api_routes_and_search() {
         let user = build(API, json!({})).unwrap();
         assert_eq!(user.url, "https://api.github.com/user");
-        let limit = build(API, json!({"operation":"getRateLimit"})).unwrap();
+        let limit = build(
+            API,
+            json!({"resource":"account","operation":"getRateLimit"}),
+        )
+        .unwrap();
         assert_eq!(limit.url, "https://api.github.com/rate_limit");
         let search = build(
             API,
-            json!({"operation":"searchIssues","search":"repo:o/r is:open",
+            json!({"resource":"search","operation":"searchIssues","search":"repo:o/r is:open",
             "query":[{"name":"per_page","value":"5"}]}),
         )
         .unwrap();
@@ -1030,10 +1030,16 @@ mod tests {
             search.url,
             "https://api.github.com/search/issues?q=repo%3Ao%2Fr+is%3Aopen&per_page=5"
         );
-        assert!(build(API, json!({"operation":"searchRepositories","search":" "})).is_err());
+        assert!(
+            build(
+                API,
+                json!({"resource":"search","operation":"searchRepositories","search":" "})
+            )
+            .is_err()
+        );
         let custom = build(
             API,
-            json!({"operation":"request","method":"PUT",
+            json!({"resource":"custom","operation":"request","method":"PUT",
             "path":"/user/starred/octo/demo","body":""}),
         )
         .unwrap();
@@ -1042,7 +1048,7 @@ mod tests {
         assert!(custom.body.is_none());
         let get = build(
             API,
-            json!({"operation":"request","path":"/orgs/acme/repos","body":"{}"}),
+            json!({"resource":"custom","operation":"request","path":"/orgs/acme/repos","body":"{}"}),
         )
         .unwrap();
         assert!(get.body.is_none() && get.method == "GET");
@@ -1061,8 +1067,7 @@ mod tests {
             .is_err()
         );
         for number in ["", "4a", "-1", "1/2"] {
-            let config =
-                json!({"owner":"o","repository":"r","operation":"getIssue","number":number});
+            let config = json!({"owner":"o","repository":"r","resource":"issues","operation":"getIssue","number":number});
             assert!(build(REPOSITORY, config).is_err(), "{number}");
         }
         for path in [
@@ -1077,27 +1082,26 @@ mod tests {
             "/a#b",
             "/",
         ] {
-            let config = json!({"operation":"request","path":path});
+            let config = json!({"resource":"custom","operation":"request","path":path});
             assert!(build(API, config).is_err(), "{path}");
         }
-        let traversal =
-            json!({"owner":"o","repository":"r","operation":"getContents","path":"a/../b"});
+        let traversal = json!({"owner":"o","repository":"r","resource":"repository","operation":"getContents","path":"a/../b"});
         assert!(build(REPOSITORY, traversal).is_err());
         assert!(
             build(
                 API,
-                json!({"operation":"request","method":"TRACE","path":"/user"})
+                json!({"resource":"custom","operation":"request","method":"TRACE","path":"/user"})
             )
             .is_err()
         );
         assert!(
             build(
                 REPOSITORY,
-                json!({"owner":"o","repository":"r","operation":"getRateLimit"})
+                json!({"owner":"o","repository":"r","resource":"account","operation":"getRateLimit"})
             )
             .is_err()
         );
-        let malformed = json!({"owner":"o","repository":"r","operation":"createIssue","body":"{"});
+        let malformed = json!({"owner":"o","repository":"r","resource":"issues","operation":"createIssue","body":"{"});
         assert!(build(REPOSITORY, malformed).is_err());
     }
 
@@ -1200,5 +1204,128 @@ mod tests {
         assert_eq!(utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(utc(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(utc(1_767_225_599), "2025-12-31T23:59:59Z");
+    }
+
+    #[test]
+    fn forms_keep_the_released_operations_and_fields() {
+        for (kind, released) in [
+            (
+                REPOSITORY,
+                include_str!("../tests/forms-2.0.0/repository.json"),
+            ),
+            (API, include_str!("../tests/forms-2.0.0/api.json")),
+        ] {
+            let old: Value = serde_json::from_str(released).unwrap();
+            let new = catalog::schema(kind).unwrap();
+            assert_eq!(new["httpBodyMiB"], old["httpBodyMiB"]);
+            let fields = new["fields"].as_array().unwrap();
+            assert_eq!(fields[0]["name"], "resource");
+            assert_eq!(fields[1]["name"], "operation");
+            assert_eq!(fields[1]["dependsOn"], "resource");
+            for field in &fields[..2] {
+                assert_eq!(field["searchable"], true);
+                assert_eq!(field["required"], true);
+                assert_eq!(field["runtimeExpression"], false);
+            }
+            let options = fields[1]["options"].as_array().unwrap();
+            assert!(
+                options
+                    .iter()
+                    .all(|o| o["parents"].as_array().unwrap().len() == 1)
+            );
+            let ids = |options: &Value| {
+                let mut ids: Vec<String> = options
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|o| o["value"].as_str().unwrap().into())
+                    .collect();
+                ids.sort();
+                ids
+            };
+            let old = old["fields"].as_array().unwrap();
+            assert_eq!(ids(&fields[1]["options"]), ids(&old[0]["options"]));
+            assert_eq!(fields[1]["default"], old[0]["default"]);
+            // Only help text and the DELETE confirmation may differ.
+            let settings = |fields: &[Value]| -> Vec<Value> {
+                fields
+                    .iter()
+                    .filter(|f| f["name"] != "confirm")
+                    .cloned()
+                    .map(|mut f| {
+                        let field = f.as_object_mut().unwrap();
+                        field.remove("description");
+                        field.remove("placeholder");
+                        f
+                    })
+                    .collect()
+            };
+            assert_eq!(settings(&fields[2..]), settings(&old[1..]));
+        }
+    }
+
+    #[test]
+    fn selectors_fail_before_any_request() {
+        let target = json!({"owner":"o","repository":"r","number":"1","path":"/user"});
+        for (kind, settings, message) in [
+            (REPOSITORY, json!({"resource":"gists"}), "resource"),
+            (REPOSITORY, json!({"resource":null}), "resource"),
+            (REPOSITORY, json!({"resource":["issues"]}), "resource"),
+            (REPOSITORY, json!({"operation":null}), "operation"),
+            (
+                REPOSITORY,
+                json!({"operation":"getPullRequest"}),
+                "operation",
+            ),
+            (REPOSITORY, json!({"resource":"pulls"}), "operation"),
+            (
+                REPOSITORY,
+                json!({"resource":"pulls","operation":"createIssue"}),
+                "operation",
+            ),
+            (API, json!({"resource":"issues"}), "resource"),
+            (API, json!({"operation":"request"}), "operation"),
+            (
+                API,
+                json!({"resource":"custom","operation":"request","method":null}),
+                "method",
+            ),
+            (
+                API,
+                json!({"resource":"custom","operation":"request","method":"DELETE"}),
+                "confirm",
+            ),
+            (
+                API,
+                json!({"resource":"custom","operation":"request","method":"DELETE","confirm":"true"}),
+                "confirm",
+            ),
+        ] {
+            let mut config = target.clone();
+            config
+                .as_object_mut()
+                .unwrap()
+                .extend(settings.as_object().unwrap().clone());
+            let result = execute_window(kind, window(config, 0, 1, false), |_, _, _| {
+                panic!("sent request before validation")
+            });
+            assert!(
+                matches!(&result, Err(NodeError::Config(msg)) if msg.contains(message)),
+                "{settings}: {result:?}"
+            );
+        }
+        // Settings left over from a custom DELETE do not affect other operations.
+        let hidden = build(API, json!({"method":"DELETE","confirm":false})).unwrap();
+        assert_eq!(hidden.method, "GET");
+        let confirmed = json!({"resource":"custom","operation":"request","method":"DELETE",
+            "confirm":true,"path":"/user/starred/octo/demo"});
+        assert_eq!(build(API, confirmed.clone()).unwrap().method, "DELETE");
+        let mut calls = 0;
+        execute_window(API, window(confirmed, 0, 3, false), |_, _, _| {
+            calls += 1;
+            Ok(reply(204, &[], ""))
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
     }
 }

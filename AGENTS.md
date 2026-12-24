@@ -1,6 +1,7 @@
 # GitHub plugin
 
-- Both nodes share `src/lib.rs`. For operation changes, keep `route`/`validate`/`request`, the matching embedded schema (`src/repository.json` or `src/api.json`), Rust route tests and `parity.py`’s `CASES` in sync. Rebuild after schema edits.
+- Add or change operations in `src/catalog.rs`. It drives the Resource and Operation choices, field visibility and routes for both nodes. Update the Rust route tests and `parity.py`’s `CASES` to match, then rebuild.
+- Keep stored resource and operation values and the read defaults stable. `tests/forms-2.0.0/` holds the last forms without a resource; a test compares every other field with them.
 - `execute` validates once per batch. Render expressions per item through `host::render` using `batch.offset + index`; preserve that source on successes and failures.
 - The worker injects the bearer token via `manifest.toml`; leave `Authorization` out of guest requests. Keep automatic retries disabled in both `descriptor` and the manifest because both nodes can write.
 

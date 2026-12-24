@@ -10,27 +10,57 @@ GitHub token:
   searches issues, pull requests and repositories, or sends a custom REST
   request to any path below `https://api.github.com`.
 
-**2.0.0 changes the default output of both nodes.** It keeps all 24
-operations and uses SDK 0.3.0 with the existing `guest-v3` protocol. The
-server and all workers need plugin protocol 0.3 and package-defined credentials.
+Choose a **Resource**, such as **Pull requests**, then one of its operations
+under **Operation**. Both lists are searchable, for example with "PR".
+
+**3.0.0 adds the Resource setting.** It uses SDK 0.5.0 and keeps all 24
+operations, their requests and their output. Use Wormation 0.53.0 or later for the
+packer, server, workers and Admin UI, with plugin protocol 0.3 active.
+
+## Upgrading from 2.x
+
+Installed 2.x nodes stay on their version. Keep that version enabled for
+pinned flows and queued runs.
+
+1. Install, approve and enable 3.0.0 separately. Under **Manage capabilities**
+   you can reuse the existing GitHub access tokens.
+2. In a draft, use **Review plugin upgrades** and select the credential.
+   Choose the **Resource** for each node. Keep the operation and other settings.
+
+   | Operation (`operation`) | Resource | Stored `resource` |
+   |---|---|---|
+   | `issues`, `getIssue`, `createIssue`, `updateIssue`, `listIssueComments`, `createIssueComment`, `addLabels` | Issues | `issues` (default) |
+   | `pullRequests`, `getPullRequest`, `createPullRequest`, `listPullRequestFiles`, `listPullRequestReviews` | Pull requests | `pulls` |
+   | `getRepository`, `listBranches`, `getContents` | Repository | `repository` |
+   | `listReleases`, `getLatestRelease` | Releases | `releases` |
+   | `listWorkflowRuns`, `dispatchWorkflow` | Actions | `actions` |
+   | `getAuthenticatedUser`, `getRateLimit` | Account | `account` (default) |
+   | `searchIssues`, `searchRepositories` | Search | `search` |
+   | `request` | Custom request | `custom` |
+
+   Without a resource the default **Issues** applies. For an operation outside
+   Issues or Account, the review then shows **Blocked** with "Validate the
+   complete draft and check required capabilities before applying". Select the
+   matching resource and review again. Saving such a draft directly fails with
+   "choose a valid operation for resource".
+3. For a custom `DELETE` request, also enable **Confirm DELETE request**
+   (`"confirm":true`). It applies to every input item. Without it the node
+   fails before sending anything. Changing the method clears it.
+4. Save, reopen and test the draft with reads before publishing. To roll back,
+   restore the previous flow version and publish it again. Check GitHub before
+   replaying any write whose outcome is uncertain.
 
 ## Upgrading from 1.x
 
-1. Install, approve and enable 2.0.0 separately. Keep the earlier package,
-   grants and credentials enabled for pinned flows and queued runs.
-2. In a draft, use **Review plugin upgrades** and select a GitHub access
-   token approved for 2.0.0. To keep the 1.x output and item counts, enable
-   **Raw data (full response)** (`useRawData: true`) on each upgraded node.
-3. For direct data, leave the checkbox off. For **Get issue**, change
-   `{{ $json.body.number }}` to `{{ $json.number }}` and
-   `{{ $json.body.body }}` to `{{ $json.body }}`. For **List issues**, the
-   next step now receives each issue separately. Remove any extra list
-   splitting. Two issues can trigger two downstream writes; an empty list
-   skips downstream actions.
-4. Save, reopen and test the draft with reads. Check mappings, counts and
-   write targets before publishing. To roll back, restore the previous flow
-   version and publish it again. Check GitHub before replaying any write
-   whose outcome is uncertain.
+Follow the steps above. The default output also changed in 2.0.0. To keep the
+1.x output and item counts, enable **Raw data (full response)**
+(`useRawData: true`) on each upgraded node.
+
+For direct data, leave the checkbox off. For **Get issue**, change
+`{{ $json.body.number }}` to `{{ $json.number }}` and `{{ $json.body.body }}`
+to `{{ $json.body }}`. For **List issues**, the next step now receives each
+issue separately. Remove any extra list splitting. Two issues can trigger two
+downstream writes; an empty list skips downstream actions.
 
 ## Upgrading from 0.1.x
 
@@ -38,7 +68,7 @@ Since 1.0.0 the plugin ships its own **GitHub access token**
 credential and no longer accepts the core *GitHub API* (`githubApi`) or
 generic HTTP credentials. Create or select the new credential during upgrade.
 The `issues`, `createIssue` and `pullRequests` operations keep their names.
-Follow the output migration above when upgrading to 2.0.0.
+Follow the resource and output steps above as well.
 
 Automatic retries are disabled for both nodes. Use an explicit error branch
 where a read should be retried.
@@ -136,11 +166,11 @@ Use `--export-smoke smoke.json` to refresh the pins after a build or
 `--marketplace` to install and check the published release. Optional checks:
 
 ```sh
-python3 -B parity.py --baseline path/to/github-1.1.0.wormation-plugin --previous path/to/github-0.1.0.wormation-plugin
+python3 -B parity.py --baseline path/to/github-2.0.0.wormation-plugin --previous path/to/github-0.1.0.wormation-plugin
 ```
 
-`--baseline` compares the 1.1.0 envelope with full mode and tests an upgrade
-and rollback in a draft. `--previous` checks the 0.1.0 pin, credential change
+`--baseline` compares full output with 2.0.0 and tests upgrades and rollback
+in drafts, including a missing resource. `--previous` checks the 0.1.0 pin, credential change
 and Issues trigger registration.
 
 Releases use the [Wormation release action](https://github.com/wormation/plugin-release-action) on version tags matching the package manifest.

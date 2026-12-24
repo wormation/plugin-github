@@ -14,7 +14,7 @@ jobs:
           persist-credentials: false
       - run: cargo test --locked
       - id: build
-        uses: wormation/plugin-release-action@c63f3edf1f11787d34386c118cecf941e32aa6ca
+        uses: wormation/plugin-release-action@63300d4ba02cb55041efa58ec31063603715ed14
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: github-candidate

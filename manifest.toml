@@ -1,5 +1,5 @@
 id = "github"
-version = "2.0.0"
+version = "3.0.0"
 kinds = ["github.repository", "github.api"]
 hosts = ["api.github.com"]
 icon = "brand:github"
@@ -7,11 +7,11 @@ protocol = "0.3.0"
 
 [execution."github.repository"]
 automatic_retry = false
-requires = ["expressions", "batch", "http", "http-body-10m"]
+requires = ["expressions", "batch", "http", "http-body-10m", "dependent-choices"]
 
 [execution."github.api"]
 automatic_retry = false
-requires = ["expressions", "batch", "http", "http-body-10m"]
+requires = ["expressions", "batch", "http", "http-body-10m", "dependent-choices"]
 
 [[credential_types]]
 id = "token"

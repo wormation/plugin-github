@@ -38,7 +38,7 @@ REPO = {"owner": "{{ $json.owner }}", "repository": "{{ $json.repository }}"}
 NUMBER = dict(REPO, number="{{ $json.number }}")
 LIST = dict(
     REPO,
-    operation="issues",
+    resource="issues", operation="issues",
     query=[
         {"name": "state", "value": "open"},
         {"name": "labels", "value": "{{ $json.labels }}"},
@@ -68,7 +68,7 @@ def smoke(kind, recipe):
                             "type": kind,
                             "position": {"x": 270, "y": 0},
                             "config": {
-                                "operation": "issues",
+                                "resource": "issues", "operation": "issues",
                                 "useRawData": False,
                                 "credential": "rustmation:credential:0",
                                 "owner": "{{ $json.owner }}",
@@ -99,6 +99,70 @@ def deny_retry(call, node, config):
         assert "retry" in str(err).lower(), err
     else:
         raise AssertionError("accepted automatic retries for a GitHub node")
+
+
+def released(config):
+    """The same settings as saved before 3.0.0 added a resource."""
+    return {key: value for key, value in config.items() if key != "resource"}
+
+
+def deny_mismatch(call, kinds, credential):
+    """Submit invalid selector pairs directly, bypassing the form."""
+    for kind, selectors in [
+        ("repo", {"resource": "pulls", "operation": "createIssue"}),
+        ("repo", {"operation": "getPullRequest"}),
+        ("repo", {"resource": "pulls"}),
+        ("repo", {"resource": "{{ $json.resource }}", "operation": "issues"}),
+        ("api", {"operation": "request"}),
+    ]:
+        flow = call("FlowService/CreateFlow", name="Mismatched operation")["flow"]
+        (start,) = flow["nodes"]
+        config = dict(NUMBER, credential=credential, **selectors)
+        flow.update(
+            nodes=[start, {"id": "step", "type": kinds[kind], "configJson": json.dumps(config)}],
+            edges=[{"from": start["id"], "to": "step"}],
+        )
+        try:
+            call("FlowService/SaveFlow", flow=flow, expectedDraftVersion=flow["draftVersion"])
+        except RuntimeError as err:
+            assert "choose a valid operation for resource" in str(err), err
+        else:
+            raise AssertionError(f"accepted {selectors}")
+
+
+def review_upgrades(call, kind, account, baseline):
+    """Review 2.0.0 drafts with and without the new resource."""
+    old_kind, old_account = baseline
+    for name, config, resource in [
+        ("issue", dict(NUMBER, operation="getIssue"), None),
+        ("pull request without resource", dict(NUMBER, operation="getPullRequest"), None),
+        ("pull request", dict(NUMBER, operation="getPullRequest"), "pulls"),
+    ]:
+        flow = call("FlowService/CreateFlow", name="GitHub upgrade")["flow"]
+        (start,) = flow["nodes"]
+        flow.update(
+            nodes=[start, {"id": "read", "type": old_kind, "configJson": json.dumps(dict(config, credential=old_account))}],
+            edges=[{"from": start["id"], "to": "read"}],
+        )
+        flow = save_and_reopen(call, flow)
+        target = dict(config, credential=account, **({"resource": resource} if resource else {}))
+        review = call("FlowService/ReviewPluginUpgrade", flow=flow, selection=[{
+            "nodeId": "read", "source": old_kind, "target": kind, "configJson": json.dumps(target),
+        }])
+        (diagnostic,) = review["diagnostics"]
+        print("review", name, "->", diagnostic["status"], diagnostic.get("reasons", []), flush=True)
+        assert (diagnostic["status"] == "Ready") == (name != "pull request without resource"), diagnostic
+        if resource:
+            original = flow["nodes"]
+            published = call("VersionService/PublishFlow", flowId=flow["id"], expectedDraftVersion=flow["draftVersion"],
+                             expectedPublishedVersion=flow.get("publishedVersion", "0"))["flow"]
+            (patch,) = review["patch"]
+            published["nodes"][1].update(type=kind, configJson=patch["configJson"])
+            upgraded = save_and_reopen(call, published)
+            assert run_draft(call, upgraded, [ITEM], "read")
+            restored = call("VersionService/RestoreVersion", flowId=flow["id"], version=flow["draftVersion"],
+                            expectedDraftVersion=upgraded["draftVersion"])["flow"]
+            assert restored["nodes"] == original
 
 
 def active_trigger_flow(call, kind, credential):
@@ -139,77 +203,81 @@ def active_trigger_flow(call, kind, credential):
 # name, kind ("repo" or "api"), config, items, expected (method, path) or None, succeeds, error fragment
 CASES = [
     ("list", "repo", LIST, 1, ("GET", P + "/issues?state=open&labels=Caf%C3%A9+%26+Co&per_page=1&page=2"), True, None),
-    ("repository", "repo", dict(REPO, operation="getRepository"), 1, ("GET", P), True, None),
-    ("branches", "repo", dict(REPO, operation="listBranches"), 1, ("GET", P + "/branches"), True, None),
-    ("contents", "repo", dict(REPO, operation="getContents", path="docs/read me.md"), 1,
+    ("repository", "repo", dict(REPO, resource="repository", operation="getRepository"), 1, ("GET", P), True, None),
+    ("branches", "repo", dict(REPO, resource="repository", operation="listBranches"), 1, ("GET", P + "/branches"), True, None),
+    ("contents", "repo", dict(REPO, resource="repository", operation="getContents", path="docs/read me.md"), 1,
      ("GET", P + "/contents/docs/read%20me.md"), True, None),
-    ("releases", "repo", dict(REPO, operation="listReleases"), 1, ("GET", P + "/releases"), True, None),
-    ("latest", "repo", dict(REPO, operation="getLatestRelease"), 1, ("GET", P + "/releases/latest"), True, None),
-    ("issue", "repo", dict(NUMBER, operation="getIssue"), 1, ("GET", P + "/issues/42"), True, None),
-    ("create", "repo", dict(REPO, operation="createIssue", body="{{ $json.data }}"), 1, ("POST", P + "/issues"), True, None),
-    ("update", "repo", dict(NUMBER, operation="updateIssue", body='{"state":"closed"}'), 1,
+    ("releases", "repo", dict(REPO, resource="releases", operation="listReleases"), 1, ("GET", P + "/releases"), True, None),
+    ("latest", "repo", dict(REPO, resource="releases", operation="getLatestRelease"), 1, ("GET", P + "/releases/latest"), True, None),
+    ("issue", "repo", dict(NUMBER, resource="issues", operation="getIssue"), 1, ("GET", P + "/issues/42"), True, None),
+    ("create", "repo", dict(REPO, resource="issues", operation="createIssue", body="{{ $json.data }}"), 1, ("POST", P + "/issues"), True, None),
+    ("update", "repo", dict(NUMBER, resource="issues", operation="updateIssue", body='{"state":"closed"}'), 1,
      ("PATCH", P + "/issues/42"), True, None),
-    ("comments", "repo", dict(NUMBER, operation="listIssueComments"), 1, ("GET", P + "/issues/42/comments"), True, None),
-    ("comment", "repo", dict(NUMBER, operation="createIssueComment", body='{"body":"Thanks"}'), 1,
+    ("comments", "repo", dict(NUMBER, resource="issues", operation="listIssueComments"), 1, ("GET", P + "/issues/42/comments"), True, None),
+    ("comment", "repo", dict(NUMBER, resource="issues", operation="createIssueComment", body='{"body":"Thanks"}'), 1,
      ("POST", P + "/issues/42/comments"), True, None),
-    ("labels", "repo", dict(NUMBER, operation="addLabels", body='{"labels":["bug"]}'), 1,
+    ("labels", "repo", dict(NUMBER, resource="issues", operation="addLabels", body='{"labels":["bug"]}'), 1,
      ("POST", P + "/issues/42/labels"), True, None),
-    ("pulls", "repo", dict(REPO, operation="pullRequests", query=[{"name": "base", "value": "main"}]), 1,
+    ("pulls", "repo", dict(REPO, resource="pulls", operation="pullRequests", query=[{"name": "base", "value": "main"}]), 1,
      ("GET", P + "/pulls?base=main"), True, None),
-    ("pull", "repo", dict(NUMBER, operation="getPullRequest"), 1, ("GET", P + "/pulls/42"), True, None),
-    ("open pull", "repo", dict(REPO, operation="createPullRequest", body='{"title":"x","head":"f","base":"main"}'), 1,
+    ("pull", "repo", dict(NUMBER, resource="pulls", operation="getPullRequest"), 1, ("GET", P + "/pulls/42"), True, None),
+    ("open pull", "repo", dict(REPO, resource="pulls", operation="createPullRequest", body='{"title":"x","head":"f","base":"main"}'), 1,
      ("POST", P + "/pulls"), True, None),
-    ("files", "repo", dict(NUMBER, operation="listPullRequestFiles"), 1, ("GET", P + "/pulls/42/files"), True, None),
-    ("reviews", "repo", dict(NUMBER, operation="listPullRequestReviews"), 1, ("GET", P + "/pulls/42/reviews"), True, None),
-    ("runs", "repo", dict(REPO, operation="listWorkflowRuns"), 1, ("GET", P + "/actions/runs"), True, None),
-    ("dispatch", "repo", dict(REPO, operation="dispatchWorkflow", workflow="ci.yml", body='{"ref":"main"}'), 1,
+    ("files", "repo", dict(NUMBER, resource="pulls", operation="listPullRequestFiles"), 1, ("GET", P + "/pulls/42/files"), True, None),
+    ("reviews", "repo", dict(NUMBER, resource="pulls", operation="listPullRequestReviews"), 1, ("GET", P + "/pulls/42/reviews"), True, None),
+    ("runs", "repo", dict(REPO, resource="actions", operation="listWorkflowRuns"), 1, ("GET", P + "/actions/runs"), True, None),
+    ("dispatch", "repo", dict(REPO, resource="actions", operation="dispatchWorkflow", workflow="ci.yml", body='{"ref":"main"}'), 1,
      ("POST", P + "/actions/workflows/ci.yml/dispatches"), True, None),
     ("user", "api", {}, 1, ("GET", "/user"), True, None),
-    ("rate", "api", {"operation": "getRateLimit"}, 1, ("GET", "/rate_limit"), True, None),
-    ("search", "api", {"operation": "searchIssues", "search": "repo:{{ $json.owner }}/{{ $json.repository }} is:open"}, 1,
+    ("rate", "api", {"resource": "account", "operation": "getRateLimit"}, 1, ("GET", "/rate_limit"), True, None),
+    ("search", "api", {"resource": "search", "operation": "searchIssues", "search": "repo:{{ $json.owner }}/{{ $json.repository }} is:open"}, 1,
      ("GET", "/search/issues?q=repo%3Aocto%2Fdemo+is%3Aopen"), True, None),
-    ("search repos", "api", {"operation": "searchRepositories", "search": "topic:wormation-plugin"}, 1,
+    ("search repos", "api", {"resource": "search", "operation": "searchRepositories", "search": "topic:wormation-plugin"}, 1,
      ("GET", "/search/repositories?q=topic%3Awormation-plugin"), True, None),
-    ("custom", "api", {"operation": "request", "method": "PUT",
+    ("custom", "api", {"resource": "custom", "operation": "request", "method": "PUT",
                        "path": "/user/starred/{{ $json.owner }}/{{ $json.repository }}", "body": ""}, 1,
      ("PUT", "/user/starred/octo/demo"), True, None),
-    ("custom get", "api", {"operation": "request", "path": "/orgs/acme/repos",
+    ("custom get", "api", {"resource": "custom", "operation": "request", "path": "/orgs/acme/repos",
                            "query": [{"name": "type", "value": "public"}]}, 1,
      ("GET", "/orgs/acme/repos?type=public"), True, None),
-    ("absolute", "api", {"operation": "request", "path": "https://evil.example/x"}, 1, None, False, "relative"),
-    ("traversal", "api", {"operation": "request", "path": "/repos/../user"}, 1, None, False, "dot segments"),
+    ("delete", "api", {"resource": "custom", "operation": "request", "method": "DELETE", "confirm": True,
+                       "path": "/user/starred/octo/demo"}, 2, ("DELETE", "/user/starred/octo/demo"), True, None),
+    ("unconfirmed", "api", {"resource": "custom", "operation": "request", "method": "DELETE",
+                            "path": "/user/starred/octo/demo"}, 1, None, False, "confirm"),
+    ("absolute", "api", {"resource": "custom", "operation": "request", "path": "https://evil.example/x"}, 1, None, False, "relative"),
+    ("traversal", "api", {"resource": "custom", "operation": "request", "path": "/repos/../user"}, 1, None, False, "dot segments"),
     ("missing owner", "repo", dict(LIST, owner=""), 1, None, False, "owner"),
     ("dot", "repo", dict(LIST, repository=".."), 1, None, False, "dot segments"),
-    ("bad number", "repo", dict(NUMBER, operation="getIssue", number="abc"), 1, None, False, "number"),
-    ("malformed", "repo", dict(REPO, operation="createIssue", body="{"), 1, None, False, "JSON"),
+    ("bad number", "repo", dict(NUMBER, resource="issues", operation="getIssue", number="abc"), 1, None, False, "number"),
+    ("malformed", "repo", dict(REPO, resource="issues", operation="createIssue", body="{"), 1, None, False, "JSON"),
     ("wrong base", "repo", dict(LIST, baseUrl="https://other.invalid"), 1, None, False, "api.github.com"),
     ("revoked", "repo", LIST, 1, ("GET", None), False, "rejected the credential"),
     ("exhausted", "repo", LIST, 1, ("GET", None), False, "resets at 2026-01-01T00:00:00Z"),
     ("secondary", "api", {}, 1, ("GET", None), False, "retry after 60 seconds"),
-    ("denied", "repo", dict(REPO, operation="createIssue"), 1, ("POST", None), False, "issues=write"),
+    ("denied", "repo", dict(REPO, resource="issues", operation="createIssue"), 1, ("POST", None), False, "issues=write"),
     ("missing", "repo", LIST, 1, ("GET", None), False, "private or hidden"),
     ("invalid", "repo", LIST, 1, ("GET", None), False, None),
     ("boundary", "repo", LIST, 1, ("GET", None), True, None),
     ("oversize", "repo", LIST, 1, ("GET", None), False, None),
     ("batch", "repo", LIST, 16, ("GET", None), True, None),
     ("full list", "repo", dict(LIST, useRawData=True), 1, ("GET", None), True, None),
-    ("full file", "repo", dict(REPO, operation="getContents", path="docs/read me.md", useRawData=True), 1,
+    ("full file", "repo", dict(REPO, resource="repository", operation="getContents", path="docs/read me.md", useRawData=True), 1,
      ("GET", P + "/contents/docs/read%20me.md"), True, None),
-    ("directory", "repo", dict(REPO, operation="getContents", path=""), 1, ("GET", P + "/contents"), True, None),
+    ("directory", "repo", dict(REPO, resource="repository", operation="getContents", path=""), 1, ("GET", P + "/contents"), True, None),
     ("empty", "repo", dict(LIST, useRawData=False), 1, ("GET", None), True, None),
     ("full empty", "repo", dict(LIST, useRawData=True), 1, ("GET", None), True, None),
-    ("full dispatch", "repo", dict(REPO, operation="dispatchWorkflow", workflow="ci.yml",
+    ("full dispatch", "repo", dict(REPO, resource="actions", operation="dispatchWorkflow", workflow="ci.yml",
                                     body='{"ref":"main"}', useRawData=True), 1,
      ("POST", P + "/actions/workflows/ci.yml/dispatches"), True, None),
-    ("mixed", "api", {"operation": "request", "path": "/mixed"}, 1, ("GET", "/mixed"), True, None),
-    ("full mixed", "api", {"operation": "request", "path": "/mixed", "useRawData": True}, 1,
+    ("mixed", "api", {"resource": "custom", "operation": "request", "path": "/mixed"}, 1, ("GET", "/mixed"), True, None),
+    ("full mixed", "api", {"resource": "custom", "operation": "request", "path": "/mixed", "useRawData": True}, 1,
      ("GET", "/mixed"), True, None),
     ("bad flag", "repo", dict(LIST, useRawData="false"), 1, None, False, "useRawData"),
     ("null flag", "api", {"useRawData": None}, 1, None, False, "useRawData"),
     ("full failure", "api", {"useRawData": True}, 1, ("GET", "/user"), False, "rate limit exhausted"),
-    ("lost write", "repo", dict(REPO, operation="createIssue", body='{"title":"once"}'), 2,
+    ("lost write", "repo", dict(REPO, resource="issues", operation="createIssue", body='{"title":"once"}'), 2,
      ("POST", P + "/issues"), False, None),
-    ("too many", "api", {"operation": "request", "path": "/large"}, 16, ("GET", "/large"), False, "100,000"),
+    ("too many", "api", {"resource": "custom", "operation": "request", "path": "/large"}, 16, ("GET", "/large"), False, "100,000"),
     ("reflect", "api", {}, 1, ("GET", "/user"), True, None),
     ("full reflect", "api", {"useRawData": True}, 1, ("GET", "/user"), True, None),
 ]
@@ -244,7 +312,7 @@ def downstream(call, kind, account, calls, state, baseline):
     """Run both output modes through saved drafts and a linked Edit Fields node."""
     flow = call("FlowService/CreateFlow", name="GitHub response items")["flow"]
     start = flow["nodes"][0]["id"]
-    config = dict(NUMBER, operation="getIssue", credential=account)
+    config = dict(NUMBER, resource="issues", operation="getIssue", credential=account)
     flow["nodes"].extend([
         {"id": "read", "type": kind, "configJson": json.dumps(config)},
         {"id": "mapped", "type": "core.set", "configJson": mapping(start, True)},
@@ -254,7 +322,8 @@ def downstream(call, kind, account, calls, state, baseline):
     calls.clear()
     if baseline:
         old_kind, old_account = baseline
-        old_config = dict(config, credential=old_account)
+        old_config = released(dict(config, credential=old_account, useRawData=True))
+        config["useRawData"] = True
         flow["nodes"][1].update(type=old_kind, configJson=json.dumps(old_config))
         original = save_and_reopen(call, flow)
         assert run_draft(call, original, [ITEM]) == expected and len(calls) == 1
@@ -279,7 +348,7 @@ def downstream(call, kind, account, calls, state, baseline):
 
     state["mode"] = "linked"
     inputs = [dict(ITEM, repository=f"repo{i}") for i in range(16)]
-    flow["nodes"][1]["configJson"] = json.dumps(dict(REPO, operation="issues", credential=account, useRawData=False))
+    flow["nodes"][1]["configJson"] = json.dumps(dict(REPO, resource="issues", operation="issues", credential=account, useRawData=False))
     flow = save_and_reopen(call, flow)
     expected = [{"number": issue["number"], "note": issue["body"], "source": item["repository"]}
                 for i, item in enumerate(inputs) for issue in BODY[:min(i, 2)]]
@@ -295,7 +364,7 @@ def downstream(call, kind, account, calls, state, baseline):
         restored = call("VersionService/RestoreVersion", flowId=flow["id"], version=original["draftVersion"],
                         expectedDraftVersion=flow["draftVersion"])["flow"]
         assert restored["nodes"] == original["nodes"] and not calls
-        print("1.1.0 upgrade review, mapping migration and rollback without replay passed", flush=True)
+        print("2.0.0 upgrade review, mapping migration and rollback without replay passed", flush=True)
 
 
 def check(api, args):
@@ -318,7 +387,7 @@ def check(api, args):
             return 200, {"resources": {}}, RATE
         assert headers["Accept"] == "application/vnd.github+json"
         assert headers["X-GitHub-Api-Version"] == "2022-11-28"
-        assert headers["User-Agent"] in ("wormation-plugin-github/1.1.0", "wormation-plugin-github/2.0.0")
+        assert headers["User-Agent"] in ("wormation-plugin-github/2.0.0", "wormation-plugin-github/3.0.0")
         mode = state["mode"]
         if mode == "linked":
             index = int(path.split("/")[3].removeprefix("repo"))
@@ -350,7 +419,7 @@ def check(api, args):
             return 200, b"not-json"
         if mode in ["boundary", "oversize"]:
             return 200, json.dumps(BODY).encode().ljust(10 * 1024 * 1024 + int(mode == "oversize"))
-        if path.endswith("/dispatches"):
+        if method == "DELETE" or path.endswith("/dispatches"):
             return 204, b""
         if path.endswith("/contents"):
             return 200, DIRECTORY, RATE
@@ -398,7 +467,7 @@ def check(api, args):
         baseline = None
         if args.baseline:
             prior = api.install(call, args.baseline)
-            assert prior["version"] == "1.1.0"
+            assert prior["version"] == "2.0.0"
             previous_kind = next(k for k in prior["kinds"] if ".github.repository@" in k)
             previous_recipe = prior["credentialRequests"][0]["id"]
             call("PluginService/SetPluginActivation", package="github", version=prior["version"],
@@ -407,18 +476,18 @@ def check(api, args):
             previous_account = call("CredentialService/CreateCredential", name="Prior token", type=previous_recipe,
                                     fields={"token": TOKEN})["credential"]["id"]
             baseline = previous_kind, previous_account
-            result = api.run(call, previous_kind, dict(LIST, credential=previous_account), [ITEM])
+            result = api.run(call, previous_kind, released(dict(LIST, credential=previous_account, useRawData=True)), [ITEM])
             (legacy,) = json.loads(result["itemsJson"])
             assert legacy["body"] == BODY and legacy["headers"]["link"] == LINK and len(calls) == 1
             calls.clear()
 
         plugin = api.install(call, args.bundle, "wormation/plugin-github" if args.marketplace else None)
-        assert plugin["version"] == "2.0.0"
+        assert plugin["version"] == "3.0.0"
         component = base64.b64decode(json.loads(args.bundle.read_bytes())["component"])
         if not args.marketplace:
             assert component == Path("plugin.wasm").read_bytes()
         digest = hashlib.sha256(component).hexdigest()
-        assert all(k.endswith("@2.0.0:" + digest) for k in plugin["kinds"])
+        assert all(k.endswith("@3.0.0:" + digest) for k in plugin["kinds"])
         kinds = {
             "repo": next(k for k in plugin["kinds"] if ".github.repository@" in k),
             "api": next(k for k in plugin["kinds"] if ".github.api@" in k),
@@ -464,8 +533,24 @@ def check(api, args):
             print("credential test", mode, "->", outcome.split("|")[0], "user-agent:", seen[-1], flush=True)
         state["mode"] = "ok"
 
+        calls.clear()
         for kind in kinds.values():
             deny_retry(call, kind, dict(REPO, credential=account))
+        deny_mismatch(call, kinds, account)
+        assert not calls
+        if baseline:
+            review_upgrades(call, kinds["repo"], account, baseline)
+            assert [c[1] for c in calls] == [P + "/pulls/42"]
+            calls.clear()
+            listed = call("PluginService/ListPluginCredentials", package="github", version=plugin["version"])
+            (candidate,) = [c for c in listed["candidates"] if c["id"] == previous_account]
+            change = {"id": candidate["id"], "targetType": candidate["targetType"],
+                      "revision": candidate["revision"], "grant": True}
+            call("PluginService/SetPluginActivation", **dict(activation, changes=[change]))
+            result = api.run(call, kinds["repo"], dict(LIST, credential=previous_account), [ITEM])
+            assert result["status"] == "succeeded" and len(calls) == 1, result.get("error")
+            calls.clear()
+            print("reused the 2.0.0 credential", flush=True)
 
         for name, kind, config, count, expected, ok, fragment in CASES:
             state["mode"] = name
@@ -480,9 +565,9 @@ def check(api, args):
                 assert all((c[0], c[1]) == expected for c in calls), (name, calls)
             if fragment:
                 assert fragment in text, (name, result.get("error"))
-            if expected and expected[0] != "GET" and name != "custom":
+            if expected and expected[0] != "GET" and name not in ("custom", "delete"):
                 assert calls[0][2] == "application/json", (name, calls[0])
-            if name == "custom":
+            if name in ("custom", "delete"):
                 assert not calls[0][3] and calls[0][2] is None, calls[0]
             rows = json.loads(result.get("itemsJson") or "[]")
             if name == "create":
@@ -507,7 +592,7 @@ def check(api, args):
             elif ok:
                 expected_rows = {
                     "issue": [BODY[0]], "contents": [FILE_BODY], "directory": DIRECTORY,
-                    "dispatch": [{}], "search": [SEARCH], "search repos": [SEARCH], "empty": [],
+                    "dispatch": [{}], "delete": [{}] * count, "search": [SEARCH], "search repos": [SEARCH], "empty": [],
                     "mixed": [{"id": 1}, {"value": 2}, {"value": None}, {"value": [3]}, {"value": 2}],
                 }.get(name, BODY * count if expected[0] == "GET" else [BODY[0]])
                 assert rows == expected_rows, (name, rows)
@@ -547,7 +632,7 @@ def check(api, args):
             assert diagnostic["status"] != "Ready", diagnostic
             assert "Credential selectors changed" in diagnostic.get("changes", []), diagnostic
             assert any("credential" in r.lower() for r in diagnostic.get("reasons", [])), diagnostic
-            target = dict(json.loads(step["configJson"]), credential=account)
+            target = dict(json.loads(step["configJson"]), resource="pulls", credential=account)
             review = call(
                 "FlowService/ReviewPluginUpgrade",
                 flow=flow,
@@ -601,7 +686,7 @@ if __name__ == "__main__":
     parser.add_argument("--wormation", type=Path, default=Path("../../wormation"))
     parser.add_argument("--bundle", type=Path, default=Path("target/github.wormation-plugin"))
     parser.add_argument("--previous", type=Path, help="v0.1.x bundle: check pinning and the upgrade review")
-    parser.add_argument("--baseline", type=Path, help="v1.1.0 bundle: compare full output and check draft rollback")
+    parser.add_argument("--baseline", type=Path, help="v2.0.0 bundle: compare full output, upgrade drafts and roll back")
     parser.add_argument("--export-smoke", type=Path)
     parser.add_argument("--marketplace", action="store_true")
     args = parser.parse_args()
